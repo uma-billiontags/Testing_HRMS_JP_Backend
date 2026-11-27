@@ -287,8 +287,15 @@ def get_my_tasks(request):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def get_tl_tasks(request):
-    """Deprecated: TL concept removed."""
-    return Response([])
+    """Return tasks assigned to the authenticated Team Lead's direct reports."""
+    if not _is_tl(request):
+        return Response({"detail": "Team Leads only."}, status=status.HTTP_403_FORBIDDEN)
+
+    generate_recurring_tasks()
+    employee = _current_employee(request)
+    report_ids = employee.team_members.filter(is_active=True).values_list("id", flat=True)
+    tasks = task_list_queryset().filter(assigned_to_id__in=report_ids).order_by("-assigned_date", "-id")
+    return Response(TaskListSerializer(tasks, many=True).data)
 
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])

@@ -237,10 +237,20 @@ def get_department_projects(request):
     """
     dept = request.query_params.get("department", "").strip()
     mode = request.query_params.get("mode", "all").strip().lower()
+    scope = request.query_params.get("scope", "mine").strip().lower()
     if not dept:
         return Response({"detail": "Department parameter is required."}, status=status.HTTP_400_BAD_REQUEST)
 
-    tasks_qs = Task.objects.filter(department=dept)
+    tasks_qs = Task.objects.all() if scope == "team" else Task.objects.filter(department=dept)
+    if scope == "team":
+        if not _is_tl(request):
+            return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
+        tasks_qs = tasks_qs.filter(assigned_to__belong_to_tl=_current_employee(request), assigned_to__is_active=True)
+    elif not _is_admin(request):
+        employee = _current_employee(request)
+        if employee is None:
+            return Response([], status=status.HTTP_200_OK)
+        tasks_qs = tasks_qs.filter(assigned_to=employee)
     if mode == "normal":
         tasks_qs = tasks_qs.filter(recurring_source__isnull=True)
     elif mode == "recurring":
@@ -318,6 +328,7 @@ def get_project_tasks(request):
     department = request.query_params.get("department", "").strip()
     mode = request.query_params.get("mode", "all").strip().lower()
     bucket = request.query_params.get("bucket", "all").strip().lower()
+    scope = request.query_params.get("scope", "mine").strip().lower()
 
     if mode == "recurring":
         from .recurring import generate_recurring_tasks
@@ -328,9 +339,12 @@ def get_project_tasks(request):
         employee = _current_employee(request)
         if employee is None:
             return Response([], status=status.HTTP_200_OK)
-        from django.db.models import F, Q
-        if mode == "recurring":
-            qs = qs.filter(Q(assigned_to=employee) | Q(created_by_employee=employee))
+        from django.db.models import F
+        if scope == "team":
+            from .utils import _is_tl
+            if not _is_tl(request):
+                return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
+            qs = qs.filter(assigned_to__belong_to_tl=employee, assigned_to__is_active=True)
         else:
             qs = qs.filter(assigned_to=employee)
         qs = qs.order_by(
@@ -338,9 +352,9 @@ def get_project_tasks(request):
         )
     else:
         qs = qs.order_by("-assigned_date", "-id")
-    if department:
+    if department and scope != "team":
         qs = qs.filter(department=department)
-    elif getattr(request.user, "role", None) == "employee" and getattr(request.user.instance, "department", None):
+    elif scope != "team" and getattr(request.user, "role", None) == "employee" and getattr(request.user.instance, "department", None):
         qs = qs.filter(department=request.user.instance.department)
     if project_name:
         if project_name == "General Tasks":
@@ -511,6 +525,12 @@ def get_all_employees(request):
     """GET /api/tasks/get_all_employees/?department=Engineering"""
     employees = Employee.objects.all()
     department = request.query_params.get("department")
+    scope = request.query_params.get("scope", "").strip().lower()
+    if scope == "team":
+        from .utils import _is_tl, _current_employee
+        if not _is_tl(request):
+            return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
+        employees = employees.filter(belong_to_tl=_current_employee(request), is_active=True)
     if department:
         employees = employees.filter(department=department)
     data = [{"id": e.id, "name": e.name, "department": e.department} for e in employees]
@@ -535,11 +555,19 @@ def get_all_admins(request):
 @permission_classes([IsAuthenticated])
 def get_all_reporters(request):
     """
-    GET /api/tasks/get_all_reporters/
-    Returns all valid reporters (Admins).
+    GET /api/tasks/get_all_reporters/?department=Engineering
+    Returns active admins and active Team Leads for the requested department.
     """
     from accounts.models import Admin
     admins = Admin.objects.filter(is_active=True).order_by("name")
+    department = request.query_params.get("department", "").strip()
+    team_leads = Employee.objects.filter(
+        is_active=True,
+        role__iregex=r"^(tl|team lead)$",
+    )
+    if department:
+        team_leads = team_leads.filter(department__iexact=department)
+    team_leads = team_leads.order_by("name")
 
     reporters = []
     for a in admins:
@@ -550,6 +578,15 @@ def get_all_reporters(request):
             "role": "Administrator",
             "label": f"{a.name} (Admin)",
             "key": f"admin_{a.id}",
+        })
+    for employee in team_leads:
+        reporters.append({
+            "id": employee.id,
+            "name": employee.name,
+            "type": "tl",
+            "role": "Team Lead",
+            "label": f"{employee.name} (TL)",
+            "key": f"tl_{employee.id}",
         })
     return Response(reporters)
 

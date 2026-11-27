@@ -84,10 +84,12 @@ class TaskListSerializer(serializers.ModelSerializer):
         ]
 
     def get_reporter_key(self, obj):
-        if obj.assigned_by_admin_id:
-            return f"admin_{obj.assigned_by_admin_id}"
-        if obj.assigned_by_employee_id:
-            return f"tl_{obj.assigned_by_employee_id}"
+        admin_id = obj.assigned_by_admin_id or obj.created_by_admin_id
+        employee_id = obj.assigned_by_employee_id or obj.created_by_employee_id
+        if admin_id:
+            return f"admin_{admin_id}"
+        if employee_id:
+            return f"tl_{employee_id}"
         return None
 
     def get_is_recurring(self, obj):

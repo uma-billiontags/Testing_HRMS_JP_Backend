@@ -87,7 +87,7 @@ def approve_task(request, pk):
         task.task_status = Task.Status.COMPLETED
         
         task.reviewed_by_admin = request.user.instance if _is_admin(request) else None
-        task.reviewed_by_employee = None
+        task.reviewed_by_employee = None if _is_admin(request) else _current_employee(request)
             
         task.save(update_fields=[
             "quality_of_task", "rating", "admin_remarks", "reviewed_date", "task_status",

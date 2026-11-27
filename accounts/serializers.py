@@ -114,32 +114,29 @@ class EmployeeWriteSerializer(serializers.ModelSerializer):
 
     def to_internal_value(self, data):
         data = data.copy() if hasattr(data, "copy") else dict(data)
-        # Check both belong_to_admin and belong_to_tl for admin identifier
-        admin_val = data.get("belong_to_admin")
-        if admin_val is None and "belong_to_tl" in data:
-            admin_val = data.get("belong_to_tl")
-
-        if admin_val is not None:
-            if isinstance(admin_val, str):
-                if admin_val.startswith("admin_"):
-                    data["belong_to_admin"] = int(admin_val.replace("admin_", ""))
-                elif admin_val.isdigit():
-                    data["belong_to_admin"] = int(admin_val)
-                elif admin_val in ("ADMIN", "0", ""):
-                    data["belong_to_admin"] = None
-            elif isinstance(admin_val, int):
-                data["belong_to_admin"] = admin_val
-
-        # Always null out legacy belong_to_tl
-        data["belong_to_tl"] = None
         return super().to_internal_value(data)
 
     def validate(self, attrs):
         if self.instance is None and not attrs.get("password"):
             raise serializers.ValidationError({"password": "Password is required when creating a new team member."})
 
-        # All team members report directly to Admin
-        attrs["belong_to_tl"] = None
+        role = attrs.get("role", getattr(self.instance, "role", ""))
+        role_is_tl = role.strip().lower() in {"tl", "team lead"}
+        reporting_tl = attrs.get("belong_to_tl", getattr(self.instance, "belong_to_tl", None))
+        reporting_admin = attrs.get("belong_to_admin", getattr(self.instance, "belong_to_admin", None))
+
+        if role_is_tl and reporting_tl:
+            raise serializers.ValidationError({"belong_to_tl": "A Team Lead must report directly to an Admin."})
+        if reporting_tl:
+            if role_is_tl:
+                raise serializers.ValidationError({"belong_to_tl": "A Team Lead cannot report to another Team Lead."})
+            if self.instance and reporting_tl.pk == self.instance.pk:
+                raise serializers.ValidationError({"belong_to_tl": "A team member cannot report to themselves."})
+            if reporting_tl.role.strip().lower() not in {"tl", "team lead"}:
+                raise serializers.ValidationError({"belong_to_tl": "Select an employee with the TL role."})
+            attrs["belong_to_admin"] = None
+        elif reporting_admin:
+            attrs["belong_to_tl"] = None
         return attrs
     
     def create(self, validated_data):

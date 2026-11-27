@@ -88,7 +88,7 @@ def me_view(request):
     else:
         data = EmployeeSerializer(principal.instance).data
         data["auth_role"] = "employee"
-        data["is_tl"] = False
+        data["is_tl"] = principal.instance.role.strip().lower() in {"tl", "team lead"}
     return Response(data)
 
 
@@ -228,6 +228,12 @@ def bulk_create_employees(request):
         admin_lookup[adm.name.lower()] = adm
         admin_lookup[adm.email.lower()] = adm
 
+    tl_lookup = {}
+    for tl in Employee.objects.filter(is_active=True, role__iregex=r"^(tl|team lead)$"):
+        tl_lookup[str(tl.id)] = tl
+        tl_lookup[tl.name.lower()] = tl
+        tl_lookup[tl.email.lower()] = tl
+
     seen_emails_in_batch = set()
     seen_ids_in_batch = set()
 
@@ -287,13 +293,26 @@ def bulk_create_employees(request):
             password = f"Welcome@{emp_id}"
 
         target_admin = None
+        target_tl = None
         raw_rep = item.get("reporting_to") or item.get("belong_to_admin") or item.get("belong_to_tl")
         if raw_rep:
             raw_str = str(raw_rep).strip().lower()
             if raw_str.startswith("admin_"):
                 raw_str = raw_str.replace("admin_", "")
-            if raw_str in admin_lookup:
+            elif raw_str.startswith("tl_"):
+                raw_str = raw_str.replace("tl_", "")
+                target_tl = tl_lookup.get(raw_str)
+            if not target_tl and raw_str in admin_lookup:
                 target_admin = admin_lookup[raw_str]
+            elif not target_tl and raw_str in tl_lookup and role.strip().lower() not in {"tl", "team lead"}:
+                target_tl = tl_lookup[raw_str]
+
+        if role.strip().lower() in {"tl", "team lead"} and target_tl:
+            errors.append({"row": index, "employee_id": emp_id, "email": email, "error": "Team Leads must report directly to an Admin."})
+            continue
+        if role.strip().lower() not in {"tl", "team lead"} and raw_rep and not target_admin and not target_tl:
+            errors.append({"row": index, "employee_id": emp_id, "email": email, "error": f"Reporting manager '{raw_rep}' was not found."})
+            continue
 
         emp = Employee(
             employee_id=emp_id,
@@ -301,8 +320,8 @@ def bulk_create_employees(request):
             email=email,
             department=department,
             role=role,
-            belong_to_admin=target_admin,
-            belong_to_tl=None,
+            belong_to_admin=target_admin if not target_tl else None,
+            belong_to_tl=target_tl,
             is_active=bool(is_active),
         )
         emp.set_password(password)

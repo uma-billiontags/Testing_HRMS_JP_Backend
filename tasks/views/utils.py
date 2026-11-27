@@ -37,7 +37,8 @@ def _is_task_assignee(request, task):
     return False
 
 def _is_tl(request):
-    return False
+    employee = _current_employee(request)
+    return bool(employee and employee.is_active and employee.role.strip().lower() in {"tl", "team lead"})
 
 def _can_manage_tasks(request):
     """Admin-only."""
@@ -48,8 +49,16 @@ def _owns_task_for_management(request, task):
     return _is_admin(request)
 
 def _can_review_task(request, task):
-    """Admin-only."""
-    return _is_admin(request)
+    """Admins can review all tasks; TLs can review tasks assigned to direct reports."""
+    if _is_admin(request):
+        return True
+    employee = _current_employee(request)
+    return bool(
+        employee
+        and _is_tl(request)
+        and task.assigned_to_id
+        and task.assigned_to.belong_to_tl_id == employee.id
+    )
 
 
 def timezone_now():
