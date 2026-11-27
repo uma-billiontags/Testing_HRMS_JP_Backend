@@ -30,7 +30,11 @@ DEBUG = os.environ.get('DEBUG', 'False').strip().rstrip('.').lower() in ('true',
 
 # Wide open — fine while you're bouncing between Render/Railway/Vercel and
 # don't yet have a fixed final domain. Tighten this once you settle on one.
-ALLOWED_HOSTS = ["*"]
+ALLOWED_HOSTS = [
+    'hrms.billionmedia.com',
+    'localhost',
+    '127.0.0.1',
+]
 
 CSRF_TRUSTED_ORIGINS = [
     "https://*.onrender.com",
@@ -38,6 +42,7 @@ CSRF_TRUSTED_ORIGINS = [
     "https://*.vercel.app",
     "http://localhost:5173",
     "http://127.0.0.1:5173",
+    "https://hrms.billionmedia.com",
 ]
 
 CORS_ALLOW_ALL_ORIGINS = True
@@ -140,6 +145,10 @@ DATABASES = {
         },
     }
 }
+
+
+
+
 
 # DATABASES = {
 #     'default': {
