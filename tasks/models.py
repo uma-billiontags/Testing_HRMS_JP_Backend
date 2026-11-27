@@ -1,6 +1,6 @@
 # tasks/models.py
 
-# library
+# library list
 from django.db import models
 from django.utils import timezone
 from accounts.models import Admin, Employee
