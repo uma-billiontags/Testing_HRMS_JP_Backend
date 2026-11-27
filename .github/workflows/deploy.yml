@@ -25,6 +25,7 @@ jobs:
         env:
           SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_KEY }}
           SERVER_HOST: ${{ secrets.EC2_HOST }}
+          SERVER_USER: ${{ secrets.EC2_USER }}
         run: |
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
@@ -33,6 +34,11 @@ jobs:
           chmod 600 ~/.ssh/hrms_key
 
           ssh-keyscan -H "$SERVER_HOST" >> ~/.ssh/known_hosts
+
+          ssh -i ~/.ssh/hrms_key \
+            -o IdentitiesOnly=yes \
+            "$SERVER_USER@$SERVER_HOST" \
+            "echo 'AWS SSH connection successful!'"
 
       - name: Deploy files to Lightsail
         env:
@@ -47,7 +53,7 @@ jobs:
             --exclude='*.pyc' \
             --exclude='staticfiles/' \
             --exclude='media/' \
-            -e "ssh -i ~/.ssh/hrms_key" \
+            -e "ssh -i ~/.ssh/hrms_key -o IdentitiesOnly=yes" \
             ./ \
             "$SERVER_USER@$SERVER_HOST:/home/ubuntu/projects/Task_Management_HRMS_Backend/"
 
