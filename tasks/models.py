@@ -525,7 +525,6 @@ class RecurringTaskDefinition(models.Model):
             return "admin"
         return None
 
-
 class Notification(models.Model):
     class EventType(models.TextChoices):
         TASK_ASSIGNED = "task_assigned", "Task Assigned"
