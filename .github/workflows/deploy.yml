@@ -1,0 +1,80 @@
+
+name: Deploy HRMS to AWS Lightsail
+
+on:
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+concurrency:
+  group: hrms-production-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy HRMS
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_KEY }}
+          SERVER_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/hrms_key
+          chmod 600 ~/.ssh/hrms_key
+
+          ssh-keyscan -H "$SERVER_HOST" >> ~/.ssh/known_hosts
+
+      - name: Deploy files to Lightsail
+        env:
+          SERVER_HOST: ${{ secrets.EC2_HOST }}
+          SERVER_USER: ${{ secrets.EC2_USER }}
+        run: |
+          rsync -az \
+            --exclude='.git/' \
+            --exclude='venv/' \
+            --exclude='.env' \
+            --exclude='__pycache__/' \
+            --exclude='*.pyc' \
+            --exclude='staticfiles/' \
+            --exclude='media/' \
+            -e "ssh -i ~/.ssh/hrms_key" \
+            ./ \
+            "$SERVER_USER@$SERVER_HOST:/home/ubuntu/projects/Task_Management_HRMS_Backend/"
+
+      - name: Install dependencies and restart HRMS
+        env:
+          SERVER_HOST: ${{ secrets.EC2_HOST }}
+          SERVER_USER: ${{ secrets.EC2_USER }}
+        run: |
+          ssh -i ~/.ssh/hrms_key \
+            "$SERVER_USER@$SERVER_HOST" << 'ENDSSH'
+
+            set -e
+
+            cd /home/ubuntu/projects/Task_Management_HRMS_Backend
+
+            source venv/bin/activate
+
+            pip install -r requirements.txt
+
+            python manage.py check
+
+            python manage.py migrate --noinput
+
+            sudo systemctl restart hrms
+
+            sudo systemctl is-active --quiet hrms
+
+            echo "HRMS deployment successful!"
+
+          ENDSSH
