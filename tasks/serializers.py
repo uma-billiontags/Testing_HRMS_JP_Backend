@@ -1,10 +1,13 @@
 # tasks/serializers.py
 
 from rest_framework import serializers
+from django.db.models import Q
 from .models import Task, TimerSession, TaskMaster, RecurringTaskDefinition, TaskAttachment, CorrectionRequest, Notification
 from django.core.validators import URLValidator
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
+from urllib.parse import parse_qs, urlparse
+import re
 
 
 class TaskAttachmentSerializer(serializers.ModelSerializer):
@@ -66,6 +69,7 @@ class TaskListSerializer(serializers.ModelSerializer):
     reporter_key = serializers.SerializerMethodField()
     has_active_session = serializers.SerializerMethodField()
     is_recurring = serializers.SerializerMethodField()
+    approved_by_name = serializers.SerializerMethodField()
     attachments = TaskAttachmentSerializer(many=True, read_only=True)
 
     class Meta:
@@ -78,14 +82,14 @@ class TaskListSerializer(serializers.ModelSerializer):
             "priority", "start_date", "assigned_date", "due_date", "due_time", "allotted_time",
             "task_status", "total_time_taken", "remaining_or_over_time",
             "task_sheet_link", "employee_remarks", "submitted_date",
-            "quality_of_task", "rating", "admin_remarks", "reviewed_date",
+            "quality_of_task", "rating", "admin_remarks", "reviewed_date", "approved_by_name",
             "rework_count", "has_active_session", "created_by_role", "attachments", "cancel_reason",
             "is_recurring", "recurring_source", "task_creation_attachments"
         ]
 
     def get_reporter_key(self, obj):
-        admin_id = obj.assigned_by_admin_id or obj.created_by_admin_id
-        employee_id = obj.assigned_by_employee_id or obj.created_by_employee_id
+        admin_id = obj.assigned_by_admin_id
+        employee_id = obj.assigned_by_employee_id
         if admin_id:
             return f"admin_{admin_id}"
         if employee_id:
@@ -94,6 +98,10 @@ class TaskListSerializer(serializers.ModelSerializer):
 
     def get_is_recurring(self, obj):
         return obj.recurring_source_id is not None
+
+    def get_approved_by_name(self, obj):
+        reviewer = obj.reviewed_by_admin or obj.reviewed_by_employee
+        return reviewer.name if reviewer else None
 
     def get_assigned_to_name(self, obj):
         return obj.assignee_name
@@ -428,9 +436,94 @@ class RecurringTaskDefinitionCreateSerializer(serializers.ModelSerializer):
 
 
 class NotificationSerializer(serializers.ModelSerializer):
+    action_url = serializers.SerializerMethodField()
+    task_id = serializers.SerializerMethodField()
+    sub_task_id = serializers.SerializerMethodField()
+
     class Meta:
         model = Notification
         fields = [
             "id", "sender_name", "title", "message", "event_type",
-            "action_url", "is_read", "created_at"
+            "action_url", "task_id", "sub_task_id", "is_read", "created_at"
         ]
+
+    def _get_notification_task(self, obj):
+        if not hasattr(self, "_notification_task_cache"):
+            self._notification_task_cache = {}
+        if obj.pk in self._notification_task_cache:
+            return self._notification_task_cache[obj.pk]
+
+        task_pk = parse_qs(urlparse(obj.action_url or "").query).get("task", [None])[0]
+        if task_pk and task_pk.isdigit():
+            task = Task.objects.filter(pk=int(task_pk)).first()
+            if task:
+                self._notification_task_cache[obj.pk] = task
+                return task
+
+        # Older notifications did not include the task's database ID in their URL.
+        task_name_match = re.search(r"'([^']+)'", obj.message or "")
+        if not task_name_match:
+            self._notification_task_cache[obj.pk] = None
+            return None
+
+        tasks = Task.objects.filter(task_name__iexact=task_name_match.group(1))
+        if obj.recipient_employee_id:
+            employee_id = obj.recipient_employee_id
+            tasks = tasks.filter(
+                Q(assigned_to_id=employee_id)
+                | Q(assigned_by_employee_id=employee_id)
+                | Q(created_by_employee_id=employee_id)
+                | Q(assigned_to__belong_to_tl_id=employee_id)
+            )
+        task = tasks.order_by("-submitted_date", "-reviewed_date", "-id").first()
+        self._notification_task_cache[obj.pk] = task
+        return task
+
+    def get_sub_task_id(self, obj):
+        task = self._get_notification_task(obj)
+        return task.sub_task_id if task else None
+
+    def get_task_id(self, obj):
+        task = self._get_notification_task(obj)
+        return task.task_id if task else None
+
+    def get_action_url(self, obj):
+        task = self._get_notification_task(obj)
+        if not task:
+            return obj.action_url
+
+        saved_url = obj.action_url or ""
+        is_team_context = "/employee/team_tasks" in saved_url
+        is_recurring_context = "/employee/recurring_tasks" in saved_url
+
+        if task.task_status == Task.Status.COMPLETED:
+            tab = "completed"
+        elif task.task_status == Task.Status.REWORK_NEEDED:
+            tab = "list"
+        elif task.task_status in (Task.Status.SUBMITTED, Task.Status.RESUBMITTED):
+            if obj.recipient_admin_id:
+                tab = "review"
+            elif obj.recipient_employee_id and (obj.event_type == Notification.EventType.TASK_SUBMITTED):
+                employee = obj.recipient_employee
+                is_tl = (employee.role or "").strip().lower() in {"tl", "team lead"}
+                is_reporter = task.assigned_by_employee_id == employee.id or task.created_by_employee_id == employee.id
+                tab = "review" if is_tl and is_reporter else "submitted"
+            else:
+                tab = "submitted"
+        else:
+            tab = "list"
+
+        task_query = f"tab={tab}&task={task.pk}"
+        if obj.recipient_admin_id:
+            return f"/admin/task_workspace?{task_query}"
+        if obj.recipient_employee_id:
+            if is_team_context:
+                team_tab = "review" if tab in ("review", "submitted") else tab
+                mode = "recurring" if task.recurring_source_id else "normal"
+                return f"/employee/team_tasks?mode={mode}&tab={team_tab}&task={task.pk}"
+            if is_recurring_context:
+                return f"/employee/recurring_tasks?{task_query}"
+            if tab == "review":
+                return f"/employee/team_tasks?{task_query}"
+            return f"/employee/normal_tasks?{task_query}"
+        return obj.action_url

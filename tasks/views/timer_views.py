@@ -12,7 +12,7 @@ from rest_framework.permissions import IsAuthenticated
 
 from accounts.models import Employee
 from ..models import Task, TimerSession, TaskAttachment, TaskPauseLog, Notification
-from ..notification_utils import send_notification
+from ..notification_utils import send_notification, task_notification_url
 from ..activity import ActivityLog, log_activity
 from django.db import transaction
 from ..activity import ActivityLog, log_activity
@@ -28,7 +28,7 @@ from .utils import _is_admin, _current_task_actor, _is_task_assignee, timezone_n
 def get_active_session(request):
     kind, actor = _current_task_actor(request)
     if actor is None:
-        return Response({"active": False, "task": None, "task_name": None, "session": None, "active_pause": None})
+        return Response({"active": False, "task": None, "task_name": None, "task_code": None, "session": None, "active_pause": None})
 
     owner_filter = {"employee": actor} if kind == "employee" else {"admin": actor}
     session = (
@@ -60,6 +60,7 @@ def get_active_session(request):
         "active": bool(session),
         "task": session.task_id if session else None,
         "task_name": session.task.task_name if session else None,
+        "task_code": session.task.task_id if session else None,
         "session": TimerSessionSerializer(session).data if session else None,
         "active_pause": pause_data,
     })
@@ -258,7 +259,7 @@ def submit_task(request, pk):
     if not (_is_admin(request) or _is_task_assignee(request, task)):
         return Response({"detail": "This task isn't assigned to you."}, status=status.HTTP_403_FORBIDDEN)
 
-    resubmission_statuses = (Task.Status.SUBMITTED, Task.Status.UNDER_REVIEW, Task.Status.RESUBMITTED)
+    resubmission_statuses = (Task.Status.SUBMITTED, Task.Status.RESUBMITTED)
     is_resubmission = task.task_status in resubmission_statuses
     if not is_resubmission and task.task_status not in (Task.Status.IN_PROGRESS, Task.Status.PAUSED, Task.Status.NOT_STARTED):
         return Response({"detail": "This task must be in progress or paused to submit it."}, status=status.HTTP_400_BAD_REQUEST)
@@ -289,6 +290,26 @@ def submit_task(request, pk):
 
     task_sheet_link = request.data.get("task_sheet_link", "").strip()
     employee_remarks = request.data.get("employee_remarks", "").strip()
+    if task_sheet_link:
+        from urllib.parse import urlparse
+        parsed_task_link = urlparse(task_sheet_link)
+        if parsed_task_link.scheme not in {"http", "https"} or not parsed_task_link.netloc or not parsed_task_link.hostname:
+            return Response(
+                {"detail": "Enter a valid link starting with https:// or http://."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+    has_existing_submission_attachment = TaskAttachment.objects.filter(
+        task=task,
+        is_creation_attachment=False,
+    ).exclude(pk__in=delete_attachment_ids).exists()
+    has_new_submission_attachment = bool(request.FILES.getlist("attachments"))
+    if not task_sheet_link and not employee_remarks and not (
+        has_existing_submission_attachment or has_new_submission_attachment
+    ):
+        return Response(
+            {"detail": "Add a task link, remarks, or at least one attachment before submitting."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
     owner_filter = _get_task_owner_filter(request, task, kind, actor)
 
@@ -369,13 +390,19 @@ def submit_task(request, pk):
         submitter_name = task.assignee_name or "Assignee"
         from accounts.models import Admin
 
-        if task.assigned_by_admin:
+        reporter = (
+            task.assigned_by_employee
+            or task.assigned_by_admin
+            or task.created_by_employee
+            or task.created_by_admin
+        )
+        if reporter:
             send_notification(
-                recipient=task.assigned_by_admin,
+                recipient=reporter,
                 title="Task Submitted for Review",
                 message=f"{submitter_name} submitted task: '{task.task_name}' for review.",
                 event_type=Notification.EventType.TASK_SUBMITTED,
-                action_url="/admin/review_tasks",
+                action_url=task_notification_url(task, reporter, tab="submitted"),
                 sender_name=submitter_name,
             )
         else:
@@ -385,7 +412,7 @@ def submit_task(request, pk):
                     title="Task Submitted for Review",
                     message=f"{submitter_name} submitted task: '{task.task_name}' for review.",
                     event_type=Notification.EventType.TASK_SUBMITTED,
-                    action_url="/admin/review_tasks",
+                    action_url=task_notification_url(task, adm, tab="review"),
                     sender_name=submitter_name,
                 )
 

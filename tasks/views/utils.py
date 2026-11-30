@@ -79,7 +79,10 @@ def task_list_queryset():
 
     return (
         Task.objects
-        .select_related("assigned_to", "assigned_to__belong_to_tl", "assigned_to_admin", "assigned_by_admin", "assigned_by_employee")
+        .select_related(
+            "assigned_to", "assigned_to__belong_to_tl", "assigned_to_admin",
+            "assigned_by_admin", "assigned_by_employee", "reviewed_by_admin", "reviewed_by_employee",
+        )
         .prefetch_related("attachments")
         .annotate(
             _has_active_session=Exists(

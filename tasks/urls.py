@@ -9,6 +9,7 @@ urlpatterns = [
     path("create_task/", views.create_task, name="task-create"),
     path("create_and_assign/", views.create_and_assign_task, name="task-create-assign"),
     path("<int:pk>/edit/", views.edit_task, name="task-edit"),
+    path("<int:pk>/delete/", views.delete_task, name="task-delete"),
     path("<int:pk>/attachments/", views.task_attachments_view, name="task-attachments"),
     path("<int:pk>/attachments/<int:att_id>/download/", views.download_task_attachment, name="attachment-download"),
     path("<int:pk>/comments/", views.task_comments_view, name="task-comments"),

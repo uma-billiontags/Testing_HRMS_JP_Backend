@@ -37,14 +37,12 @@ class Task(models.Model):
         LOW = "low", "Low"
         MEDIUM = "medium", "Medium"
         HIGH = "high", "High"
-        URGENT = "urgent", "Urgent"
 
     class Status(models.TextChoices):
         NOT_STARTED = "not_started", "Assigned / Not Started"
         IN_PROGRESS = "in_progress", "In Progress"
         PAUSED = "paused", "Paused"
         SUBMITTED = "submitted", "Submitted"
-        UNDER_REVIEW = "under_review", "Under Review"
         REWORK_NEEDED = "rework_needed", "Rework Needed"
         RESUBMITTED = "resubmitted", "Resubmitted"
         COMPLETED = "completed", "Completed"
@@ -445,6 +443,35 @@ class TaskMaster(models.Model):
     def __str__(self):
         prefix = f"{self.project_name} — " if self.project_name else ""
         return f"{prefix}{self.task_name} — {self.default_hours}hr"
+
+
+class TaskProject(models.Model):
+    class Mode(models.TextChoices):
+        NORMAL = "normal", "Normal"
+        RECURRING = "recurring", "Recurring"
+
+    project_name = models.CharField(max_length=255)
+    department = models.CharField(max_length=100)
+    mode = models.CharField(max_length=10, choices=Mode.choices, default=Mode.NORMAL)
+    created_by_admin = models.ForeignKey(
+        Admin, null=True, blank=True, on_delete=models.SET_NULL, related_name="task_projects_created",
+    )
+    created_by_employee = models.ForeignKey(
+        Employee, null=True, blank=True, on_delete=models.SET_NULL, related_name="task_projects_created_as_employee",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["project_name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["project_name", "department", "mode"],
+                name="unique_task_project_department_mode",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.project_name} ({self.department}, {self.mode})"
     
 
 # tasks/models.py — ADD to the existing file (keep everything else as-is)

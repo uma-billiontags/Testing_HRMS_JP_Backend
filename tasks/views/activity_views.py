@@ -4,6 +4,8 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from tasks.views.utils import _is_admin, _current_employee
 from rest_framework import status
+from django.utils.dateparse import parse_date
+from django.db.models import Q
 
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
@@ -30,6 +32,31 @@ def get_all_activity(request):
     if employee_id:
         logs = logs.filter(actor_employee_id=employee_id)
 
+    search = request.query_params.get("search", "").strip()
+    if search:
+        logs = logs.filter(
+            Q(task__task_id__icontains=search)
+            | Q(task__sub_task_id__icontains=search)
+            | Q(task__task_name__icontains=search)
+            | Q(actor_admin__name__icontains=search)
+            | Q(actor_employee__name__icontains=search)
+            | Q(action__icontains=search)
+        )
+
+    start_date = request.query_params.get("start_date", "").strip()
+    if start_date:
+        parsed_start = parse_date(start_date)
+        if parsed_start is None:
+            return Response({"detail": "start_date must use YYYY-MM-DD format."}, status=status.HTTP_400_BAD_REQUEST)
+        logs = logs.filter(created_at__date__gte=parsed_start)
+
+    end_date = request.query_params.get("end_date", "").strip()
+    if end_date:
+        parsed_end = parse_date(end_date)
+        if parsed_end is None:
+            return Response({"detail": "end_date must use YYYY-MM-DD format."}, status=status.HTTP_400_BAD_REQUEST)
+        logs = logs.filter(created_at__date__lte=parsed_end)
+
     return Response([_activity_to_dict(l) for l in logs[:500]])
 
 @api_view(["GET"])
@@ -46,9 +73,35 @@ def get_my_activity(request):
         return Response({"detail": "Employees only."}, status=status.HTTP_403_FORBIDDEN)
 
     from ..activity import ActivityLog
-    logs = ActivityLog.objects.filter(task__assigned_to=employee).select_related(
+    logs = ActivityLog.objects.filter(
+        Q(task__assigned_to=employee)
+        | Q(task__created_by_employee=employee)
+        | Q(task__assigned_by_employee=employee)
+    ).select_related(
         "task", "actor_admin", "actor_employee"
     ).order_by("-created_at")
+
+    action = request.query_params.get("action", "").strip()
+    if action:
+        logs = logs.filter(action=action)
+    task_id = request.query_params.get("task_id", "").strip()
+    if task_id:
+        logs = logs.filter(task__task_id__icontains=task_id)
+    search = request.query_params.get("search", "").strip()
+    if search:
+        logs = logs.filter(
+            Q(task__task_id__icontains=search)
+            | Q(task__sub_task_id__icontains=search)
+            | Q(task__task_name__icontains=search)
+            | Q(action__icontains=search)
+        )
+    for param, lookup in (("start_date", "gte"), ("end_date", "lte")):
+        raw_date = request.query_params.get(param, "").strip()
+        if raw_date:
+            parsed_date = parse_date(raw_date)
+            if parsed_date is None:
+                return Response({"detail": f"{param} must use YYYY-MM-DD format."}, status=status.HTTP_400_BAD_REQUEST)
+            logs = logs.filter(**{f"created_at__date__{lookup}": parsed_date})
 
     return Response([_activity_to_dict(l) for l in logs[:500]])
 

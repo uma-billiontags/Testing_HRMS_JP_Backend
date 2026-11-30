@@ -16,13 +16,25 @@ from django.shortcuts import get_object_or_404
 def generate_recurring_tasks(as_of_date=None):
     as_of_date = as_of_date or timezone.localdate()
 
+    # Earlier versions pre-created one upcoming occurrence. Remove untouched
+    # future placeholders so the task only enters the database on its scheduled
+    # day. Preserve any future row that already has recorded work.
+    Task.objects.filter(
+        recurring_source__isnull=False,
+        generated_for_date__gt=as_of_date,
+        task_status=Task.Status.NOT_STARTED,
+        total_time_taken=0,
+        submitted_date__isnull=True,
+        sessions__isnull=True,
+    ).delete()
+
     defs = RecurringTaskDefinition.objects.filter(
         is_active=True,
     ).filter(Q(end_date__isnull=True) | Q(end_date__gte=as_of_date))
 
     for d in defs:
-        # A future occurrence is created up front so the recurring task appears
-        # immediately. Ignore it when advancing the generator through today.
+        # Only create occurrences whose scheduled date has arrived. Future
+        # occurrences must not appear in the task list before their due day.
         last_generated = d.generated_tasks.filter(
             generated_for_date__lte=as_of_date
         ).aggregate(m=Max("generated_for_date"))["m"]
@@ -56,38 +68,6 @@ def generate_recurring_tasks(as_of_date=None):
                     ),
                 )
             cursor += timedelta(days=1)
-
-        # Keep one upcoming occurrence visible even when the start date or the
-        # next selected weekday is in the future.
-        weekdays = set(d.weekdays or [])
-        if weekdays:
-            next_date = max(as_of_date, d.start_date)
-            while (
-                (not d.end_date or next_date <= d.end_date)
-                and (next_date.weekday() not in weekdays or next_date.isoformat() in excluded)
-            ):
-                next_date += timedelta(days=1)
-            if not d.end_date or next_date <= d.end_date:
-                Task.objects.get_or_create(
-                    recurring_source=d,
-                    generated_for_date=next_date,
-                    defaults=dict(
-                        project_name=d.project_name,
-                        department=d.department,
-                        task_name=d.task_name,
-                        task_details=d.task_details,
-                        assigned_to=d.assigned_to,
-                        assigned_to_admin=d.assigned_to_admin,
-                        priority=d.priority,
-                        allotted_time=d.allotted_time,
-                        due_date=next_date,
-                        assigned_by_admin=d.assigned_by_admin,
-                        assigned_by_employee=d.assigned_by_employee,
-                        created_by_admin=d.assigned_by_admin,
-                        created_by_employee=d.assigned_by_employee,
-                        task_status=Task.Status.NOT_STARTED,
-                    ),
-                )
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
@@ -214,11 +194,32 @@ def create_recurring_task(request):
     serializer = RecurringTaskDefinitionCreateSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
 
+    if _is_tl(request):
+        assignee = serializer.validated_data.get("assigned_to")
+        if assignee is not None and (not assignee.is_active or assignee.belong_to_tl_id != employee.id):
+            return Response({"detail": "You can assign tasks only to your active direct reports."}, status=status.HTTP_403_FORBIDDEN)
+
     if _is_admin(request):
         definition = serializer.save(assigned_by_admin=request.user.instance)
     else:
         definition = serializer.save(assigned_by_employee=employee)
     generate_recurring_tasks()
+
+    assignee = definition.assigned_to or definition.assigned_to_admin
+    if assignee:
+        next_task = definition.generated_tasks.order_by("generated_for_date", "id").first()
+        if next_task:
+            sender = request.user.instance.name if hasattr(request.user, "instance") and request.user.instance else "Management"
+            from ..models import Notification
+            from ..notification_utils import send_notification, task_notification_url
+            send_notification(
+                recipient=assignee,
+                title="New Recurring Task Assigned",
+                message=f"{sender} assigned you a recurring task: '{definition.task_name}'.",
+                event_type=Notification.EventType.TASK_ASSIGNED,
+                action_url=task_notification_url(next_task, assignee),
+                sender_name=sender,
+            )
 
     return Response(RecurringTaskDefinitionSerializer(definition).data, status=status.HTTP_201_CREATED)
 
@@ -273,6 +274,9 @@ def get_my_tasks(request):
         return Response({"detail": "Employees only."}, status=status.HTTP_403_FORBIDDEN)
     
     mode = request.query_params.get("mode", "").strip().lower()
+    bucket = request.query_params.get("bucket", "all").strip().lower()
+    notification_task_id = request.query_params.get("task_id", "")
+    notification_task_q = Q(pk=int(notification_task_id)) if notification_task_id.isdigit() else Q(pk__isnull=True)
     from django.db.models import F
     tasks = task_list_queryset().filter(assigned_to=employee).order_by(
         F("due_date").asc(nulls_last=True), F("due_time").asc(nulls_last=True), "id"
@@ -281,6 +285,19 @@ def get_my_tasks(request):
         tasks = tasks.filter(recurring_source__isnull=True)
     elif mode == "recurring":
         tasks = tasks.filter(recurring_source__isnull=False)
+
+    if bucket == "active":
+        tasks = tasks.filter(~Q(task_status__in=[
+            Task.Status.SUBMITTED,
+            Task.Status.RESUBMITTED,
+            Task.Status.COMPLETED,
+            Task.Status.CANCELLED,
+        ]) | notification_task_q)
+    elif bucket == "submitted":
+        tasks = tasks.filter(Q(task_status__in=[Task.Status.SUBMITTED, Task.Status.RESUBMITTED]) | notification_task_q)
+    elif bucket == "completed":
+        tasks = tasks.filter(Q(task_status=Task.Status.COMPLETED) | notification_task_q)
+
     return Response(TaskListSerializer(tasks, many=True).data)
 
 

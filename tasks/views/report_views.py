@@ -503,6 +503,7 @@ def get_assigned_hours_tracking(request):
     is_admin = _is_admin(request)
     current_emp = _current_employee(request)
     current_adm = _current_admin(request)
+    is_tl_user = _is_tl(request) if not is_admin else False
 
     if not is_admin and current_emp is None:
         return Response({"detail": "Not authorized."}, status=status.HTTP_403_FORBIDDEN)
@@ -528,8 +529,31 @@ def get_assigned_hours_tracking(request):
     actor_role = "all"
 
     employees_list = []
-    if not is_admin:
-        # Regular employee viewing their own
+    if is_tl_user:
+        team_employees = Employee.objects.filter(is_active=True).filter(
+            db_models.Q(pk=current_emp.id) | db_models.Q(belong_to_tl=current_emp)
+        ).order_by("name")
+        employees_list = list(team_employees.values("id", "name", "department"))
+        if employee_param == "team":
+            base_tasks = task_list_queryset().filter(assigned_to__in=team_employees)
+            actor_id = "team"
+            actor_name = "My Team"
+            actor_role = "team"
+        elif employee_param and employee_param.isdigit():
+            selected_emp = team_employees.filter(pk=int(employee_param)).first()
+            if selected_emp is None:
+                return Response({"detail": "You can only view your own team."}, status=status.HTTP_403_FORBIDDEN)
+            base_tasks = task_list_queryset().filter(assigned_to=selected_emp)
+            actor_id = selected_emp.id
+            actor_name = selected_emp.name
+            actor_role = "employee"
+        else:
+            base_tasks = task_list_queryset().filter(assigned_to=current_emp)
+            actor_id = current_emp.id
+            actor_name = current_emp.name
+            actor_role = "employee"
+    elif not is_admin:
+        # Regular employee viewing their own data only.
         base_tasks = task_list_queryset().filter(assigned_to=current_emp)
         actor_id = current_emp.id
         actor_name = current_emp.name
@@ -552,14 +576,19 @@ def get_assigned_hours_tracking(request):
             actor_name = current_adm.name
             actor_role = "admin"
         else:
-            base_tasks = task_list_queryset()
+            base_tasks = task_list_queryset().filter(assigned_to__isnull=False)
             actor_id = "all"
             actor_name = "All Employees"
             actor_role = "all"
 
     # Active employees count for computing team averages
-    active_employees_count = max(1, Employee.objects.filter(is_active=True).count()) if is_admin else 1
-    is_aggregate = (actor_role == "all")
+    if actor_role == "all":
+        active_employees_count = max(1, Employee.objects.filter(is_active=True).count())
+    elif actor_role == "team":
+        active_employees_count = max(1, len(employees_list))
+    else:
+        active_employees_count = 1
+    is_aggregate = actor_role in {"all", "team"}
 
     # 1. Month tracking
     month_cap = _calculate_month_work_capacity(req_year, req_month)
@@ -645,8 +674,6 @@ def get_assigned_hours_tracking(request):
         employees_list = list(
             Employee.objects.filter(is_active=True).values("id", "name", "department").order_by("name")
         )
-    elif not is_tl_user:
-        employees_list = []
 
     return Response({
         "actor": {

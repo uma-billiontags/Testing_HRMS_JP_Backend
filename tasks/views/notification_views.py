@@ -78,8 +78,8 @@ def mark_notification_read(request, pk):
 def mark_all_notifications_read(request):
     """
     POST /api/tasks/notifications/mark_all_read/
-    Marks all notifications for the logged-in user as read.
+    Clears all notifications for the logged-in user from their notification feed.
     """
     qs = _get_notification_queryset(request)
-    updated_count = qs.filter(is_read=False).update(is_read=True)
-    return Response({"detail": "All notifications marked as read.", "updated_count": updated_count})
+    deleted_count, _ = qs.delete()
+    return Response({"detail": "All notifications cleared.", "deleted_count": deleted_count})
