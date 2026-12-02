@@ -35,7 +35,9 @@ ALLOWED_HOSTS = [
     'hrms.billionmedia.com',
     'localhost',
     '127.0.0.1',
+    'hrmstaskbackendj-jp-production.up.railway.app',
 ]
+
 
 CSRF_TRUSTED_ORIGINS = [
 
@@ -50,6 +52,8 @@ CSRF_TRUSTED_ORIGINS = [
     "http://127.0.0.1:5173",
 
     "https://hrms.billionmedia.com",
+    
+    "https://hrmstaskbackendj-jp-production.up.railway.app",
 
 ]
 
