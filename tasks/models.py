@@ -52,9 +52,9 @@ class Task(models.Model):
     class Quality(models.TextChoices):
         EXCELLENT = "excellent", "Excellent"
         GOOD = "good", "Good"
-        NEEDS_IMPROVEMENT = "needs_improvement", "Satisfactory"
-        REWORK_NEEDED = "rework_needed", "Below Expectations"
-        REJECTED = "rejected", "Unsatisfactory"
+        SATISFACTORY = "satisfactory", "Satisfactory"
+        BELOW_EXPECTATIONS = "below_expectations", "Below Expectations"
+        UNSATISFACTORY = "unsatisfactory", "Unsatisfactory"
 
     # ── System-generated identifier, e.g. "TASK-001" ──────────────────────
     task_id = models.CharField(max_length=20, unique=True, editable=False, blank=True)
