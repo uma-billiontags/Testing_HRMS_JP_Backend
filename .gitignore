@@ -1,2 +1,5 @@
 ca.pem
 .env
+__pycache__/
+*.py[cod]
+db.sqlite3
