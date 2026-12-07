@@ -215,7 +215,7 @@ class Task(models.Model):
             self.department = self.assigned_to.department
             update_fields.append("department")
 
-        # 3. Department or Admin Sub Task ID (ADMIN-1, F-1, CD-1, PT-1)
+        # 3. Prefix sub-task IDs by task mode (NPA-1 for normal, RPA-1 for recurring).
         if not self.sub_task_id:
             prefix = None
 
@@ -227,6 +227,7 @@ class Task(models.Model):
                 prefix = get_department_prefix(self.department)
 
             if prefix:
+                prefix = f"{'R' if self.recurring_source_id else 'N'}{prefix}"
                 # Normal and recurring tasks have independent department sequences.
                 task_type_qs = Task.objects.filter(
                     recurring_source__isnull=self.recurring_source_id is None,

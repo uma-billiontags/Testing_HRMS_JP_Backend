@@ -70,6 +70,7 @@ class TaskListSerializer(serializers.ModelSerializer):
     has_active_session = serializers.SerializerMethodField()
     is_recurring = serializers.SerializerMethodField()
     approved_by_name = serializers.SerializerMethodField()
+    created_by_name = serializers.SerializerMethodField()
     attachments = TaskAttachmentSerializer(many=True, read_only=True)
 
     class Meta:
@@ -83,7 +84,7 @@ class TaskListSerializer(serializers.ModelSerializer):
             "task_status", "total_time_taken", "remaining_or_over_time",
             "task_sheet_link", "employee_remarks", "submitted_date",
             "quality_of_task", "rating", "admin_remarks", "reviewed_date", "approved_by_name",
-            "rework_count", "has_active_session", "created_by_role", "attachments", "cancel_reason",
+            "rework_count", "has_active_session", "created_by_role", "created_by_name", "attachments", "cancel_reason",
             "is_recurring", "recurring_source", "task_creation_attachments"
         ]
 
@@ -102,6 +103,10 @@ class TaskListSerializer(serializers.ModelSerializer):
     def get_approved_by_name(self, obj):
         reviewer = obj.reviewed_by_admin or obj.reviewed_by_employee
         return reviewer.name if reviewer else None
+
+    def get_created_by_name(self, obj):
+        creator = obj.created_by_admin or obj.created_by_employee
+        return creator.name if creator else None
 
     def get_assigned_to_name(self, obj):
         return obj.assignee_name
