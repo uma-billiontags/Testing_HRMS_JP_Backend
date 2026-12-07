@@ -527,6 +527,12 @@ class RecurringTaskDefinition(models.Model):
     assigned_by_employee = models.ForeignKey(
         Employee, null=True, blank=True, on_delete=models.PROTECT, related_name="recurring_created_as_tl"
     )
+    created_by_admin = models.ForeignKey(
+        Admin, null=True, blank=True, on_delete=models.SET_NULL, related_name="recurring_definitions_created"
+    )
+    created_by_employee = models.ForeignKey(
+        Employee, null=True, blank=True, on_delete=models.SET_NULL, related_name="recurring_definitions_created_as_employee"
+    )
 
     is_active = models.BooleanField(default=True)  # admin can stop future generation without deleting history
     created_at = models.DateTimeField(auto_now_add=True)

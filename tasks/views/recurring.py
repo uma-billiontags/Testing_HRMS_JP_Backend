@@ -62,8 +62,8 @@ def generate_recurring_tasks(as_of_date=None):
                         due_date=cursor,
                         assigned_by_admin=d.assigned_by_admin,
                         assigned_by_employee=d.assigned_by_employee,
-                        created_by_admin=d.assigned_by_admin,
-                        created_by_employee=d.assigned_by_employee,
+                        created_by_admin=d.created_by_admin,
+                        created_by_employee=d.created_by_employee,
                         task_status=Task.Status.NOT_STARTED,
                     ),
                 )
@@ -199,10 +199,36 @@ def create_recurring_task(request):
         if assignee is not None and (not assignee.is_active or assignee.belong_to_tl_id != employee.id):
             return Response({"detail": "You can assign tasks only to your active direct reports."}, status=status.HTTP_403_FORBIDDEN)
 
-    if _is_admin(request):
-        definition = serializer.save(assigned_by_admin=request.user.instance)
-    else:
-        definition = serializer.save(assigned_by_employee=employee)
+    from accounts.models import Admin, Employee
+
+    reporter_type = request.data.get("reporter_type")
+    reporter_id = request.data.get("reporter_id")
+    reporter_key = str(request.data.get("reporter") or "").strip()
+    if reporter_key and not reporter_type:
+        if reporter_key.startswith("admin_"):
+            reporter_type, reporter_id = "admin", reporter_key.removeprefix("admin_")
+        elif reporter_key.startswith(("tl_", "emp_")):
+            reporter_type, reporter_id = "employee", reporter_key.split("_", 1)[1]
+
+    reporter_admin = None
+    reporter_employee = None
+    if reporter_type == "admin" and reporter_id:
+        reporter_admin = Admin.objects.filter(pk=reporter_id, is_active=True).first()
+        if reporter_admin is None:
+            return Response({"detail": "Select a valid reporter."}, status=status.HTTP_400_BAD_REQUEST)
+    elif reporter_type in ("tl", "employee") and reporter_id:
+        reporter_employee = Employee.objects.filter(pk=reporter_id, is_active=True).first()
+        if reporter_employee is None:
+            return Response({"detail": "Select a valid reporter."}, status=status.HTTP_400_BAD_REQUEST)
+    elif reporter_key:
+        return Response({"detail": "Select a valid reporter."}, status=status.HTTP_400_BAD_REQUEST)
+
+    definition = serializer.save(
+        assigned_by_admin=reporter_admin,
+        assigned_by_employee=reporter_employee,
+        created_by_admin=request.user.instance if _is_admin(request) else None,
+        created_by_employee=employee,
+    )
     generate_recurring_tasks()
 
     assignee = definition.assigned_to or definition.assigned_to_admin

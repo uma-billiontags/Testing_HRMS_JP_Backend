@@ -48,7 +48,7 @@ def create_task(request):
     serializer = TaskCreateSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
 
-    task = serializer.save(assigned_by_admin=request.user.instance, created_by_admin=request.user.instance)
+    task = serializer.save(created_by_admin=request.user.instance)
     return Response(TaskListSerializer(task).data, status=status.HTTP_201_CREATED)
 
 
@@ -109,7 +109,6 @@ def create_and_assign_task(request):
 
     with transaction.atomic():
         task = serializer.save(
-            assigned_by_admin=request.user.instance,
             created_by_admin=request.user.instance,
             task_status=Task.Status.NOT_STARTED,
         )
@@ -631,7 +630,6 @@ def quick_create_task(request):
     reporter_type = request.data.get("reporter_type")
     reporter_id = request.data.get("reporter_id")
     reporter_raw = request.data.get("reporter")
-    reporter_was_provided = any(key in request.data for key in ("reporter", "reporter_type", "reporter_id"))
     if reporter_raw and not reporter_type:
         raw_str = str(reporter_raw)
         if raw_str.startswith("admin_"):
@@ -654,18 +652,7 @@ def quick_create_task(request):
         assigned_by_admin = Admin.objects.filter(pk=reporter_id).first()
     elif reporter_type in ["tl", "employee"] and reporter_id:
         assigned_by_employee = Employee.objects.filter(pk=reporter_id).first()
-    elif not reporter_was_provided:
-        # Defaults
-        if _is_admin(request):
-            assigned_by_admin = request.user.instance
-        else:
-            current_emp = request.user.instance
-            if current_emp and getattr(current_emp, "belong_to_admin", None):
-                assigned_by_admin = current_emp.belong_to_admin
-            elif current_emp and getattr(current_emp, "belong_to_tl", None):
-                assigned_by_employee = current_emp.belong_to_tl
-            else:
-                assigned_by_admin = Admin.objects.first()
+
 
     task = Task.objects.create(
         task_name=task_name,
@@ -759,6 +746,19 @@ def get_all_reporters(request):
         team_leads = team_leads.filter(department__iexact=department)
     team_leads = team_leads.order_by("name")
 
+    report_to_ids = Employee.objects.filter(is_active=True, belong_to_tl__isnull=False)
+    if department:
+        report_to_ids = report_to_ids.filter(department__iexact=department)
+    report_to_ids = set(report_to_ids.values_list("belong_to_tl_id", flat=True))
+    current_employee = _current_employee(request)
+    if current_employee and current_employee.belong_to_tl_id:
+        report_to_ids.add(current_employee.belong_to_tl_id)
+    team_lead_ids = set(team_leads.values_list("id", flat=True))
+    reporting_employees = Employee.objects.filter(
+        pk__in=report_to_ids - team_lead_ids,
+        is_active=True,
+    ).order_by("name")
+
     reporters = []
     for a in admins:
         reporters.append({
@@ -776,6 +776,15 @@ def get_all_reporters(request):
             "type": "tl",
             "role": "Team Lead",
             "label": f"{employee.name} (TL)",
+            "key": f"tl_{employee.id}",
+        })
+    for employee in reporting_employees:
+        reporters.append({
+            "id": employee.id,
+            "name": employee.name,
+            "type": "tl",
+            "role": "Reporting To",
+            "label": f"{employee.name} (Reporting To)",
             "key": f"tl_{employee.id}",
         })
     return Response(reporters)
