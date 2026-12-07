@@ -112,7 +112,7 @@ def _activity_to_dict(log):
         "task_id": log.task.task_id,
         "task_name": log.task.task_name,
         "actor_name": log.actor_name,
-        "actor_role": "admin" if log.actor_admin_id else ("employee" if log.actor_employee_id else "system"),
+        "actor_role": "admin" if log.actor_admin_id else ("team lead" if log.actor_employee_id and log.actor_employee.role.strip().lower() in {"tl", "team lead"} else ("employee" if log.actor_employee_id else "system")),
         "action": log.action,
         "action_label": log.get_action_display(),
         "from_status": log.from_status,
