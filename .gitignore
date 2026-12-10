@@ -1,5 +1,13 @@
-ca.pem
+# Environment variables
 .env
+.env.*
+!.env.example
+
+# Python
+venv/
+.venv/
 __pycache__/
 *.py[cod]
-db.sqlite3
+
+# Database
+# db.sqlite3

@@ -13,20 +13,28 @@ urlpatterns = [
     path("<int:pk>/attachments/", views.task_attachments_view, name="task-attachments"),
     path("<int:pk>/attachments/<int:att_id>/download/", views.download_task_attachment, name="attachment-download"),
     path("<int:pk>/comments/", views.task_comments_view, name="task-comments"),
+    path("request_departments/", views.get_task_request_departments, name="task-request-departments"),
+    path("request_recipients/", views.get_task_request_recipients, name="task-request-recipients"),
+    path("requests/", views.task_request_inbox, name="task-request-inbox"),
+    path("requests/<int:req_id>/decision/", views.decide_task_request, name="task-request-decision"),
+    path("<int:pk>/detail/", views.get_task_detail_for_modal, name="task-detail-modal"),
+    path("<int:pk>/requests/", views.task_requests_view, name="task-requests"),
+    path("<int:pk>/requests/<int:req_id>/submit_requirement/", views.submit_task_request_requirement, name="task-request-submit-requirement"),
+    path("<int:pk>/requests/<int:req_id>/files/<int:file_id>/download/", views.download_task_request_file, name="task-request-file-download"),
+    path("<int:pk>/requests/<int:req_id>/download/", views.download_task_request_attachment, name="task-request-attachment-download"),
+    path("<int:pk>/requests/<int:req_id>/download_response/", views.download_task_request_response_attachment, name="task-request-response-download"),
     path("assign_task/<int:pk>/", views.assign_task, name="task-assign"),
 
     path("get_all_departments/", views.get_all_departments, name="task-departments"),
     path("departments/overview/", views.get_departments_overview, name="departments-overview"),
     path("departments/projects/", views.get_department_projects, name="department-projects"),
     path("project_tasks/", views.get_project_tasks, name="project-tasks"),
+    path("<int:pk>/department-request-decision/", views.decide_department_request, name="department-request-decision"),
     path("quick_create/", views.quick_create_task, name="task-quick-create"),
     path("get_all_employees/", views.get_all_employees, name="task-employees"),
     path("get_priority_choices/", views.get_priority_choices, name="task-priorities"),
 
     # ── Task Master / Catalog ─────────────────────────────────────────────
-    path("task_master/", views.task_master_view, name="task-master"),
-    path("task_master/<int:pk>/", views.task_master_detail_view, name="task-master-detail"),
-
     path("my_tasks/", views.get_my_tasks, name="employee-my-tasks"),
     path("tl_tasks/", views.get_tl_tasks, name="tl-tasks"),
 
@@ -45,16 +53,6 @@ urlpatterns = [
     path("<int:pk>/review/approve/", views.approve_task, name="task-review-approve"),
     path("<int:pk>/review/rework/", views.request_rework, name="task-review-rework"),
     path("rework_tasks/", views.get_rework_tasks, name="task-rework-tasks"),
-
-    # ── Time corrections ─── NOTE: these use "sessions/" and "corrections/",
-    # NOT "tasks/" — make sure whatever include() maps this urls.py doesn't
-    # prefix everything with /api/tasks/, or these paths won't match
-    # /api/sessions/... and /api/corrections/... at all.
-    path("sessions/<int:session_id>/correction-request/", views.request_correction, name="correction-request"),
-    path("corrections/pending/", views.get_pending_corrections, name="correction-pending"),
-    path("corrections/approved/", views.get_approved_corrections, name="correction-approved"),
-    path("corrections/rejected/", views.get_rejected_corrections, name="correction-rejected"),
-    path("corrections/<int:pk>/decision/", views.decide_correction, name="correction-decision"),
 
     # ── Hold / Cancel  ──────────────────────────────────────────
     path("<int:pk>/hold/", views.hold_task, name="task-hold"),
@@ -90,6 +88,8 @@ urlpatterns = [
     # ── Notifications ────────────────────────────────────────────────────
     path("notifications/", views.get_notifications, name="notifications-list"),
     path("notifications/unread_count/", views.get_unread_notification_count, name="notifications-unread-count"),
+    path("notifications/department_requests/count/", views.get_department_request_notification_count, name="department-request-notification-count"),
+    path("notifications/department_requests/mark_read/", views.mark_department_request_notifications_read, name="department-request-notifications-mark-read"),
     path("notifications/<int:pk>/mark_read/", views.mark_notification_read, name="notifications-mark-read"),
     path("notifications/mark_all_read/", views.mark_all_notifications_read, name="notifications-mark-all-read"),
     

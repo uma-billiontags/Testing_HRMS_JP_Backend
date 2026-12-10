@@ -664,6 +664,46 @@ def get_assigned_hours_tracking(request):
             ],
         })
 
+    # Per-person daily rows power the horizontal weekly progress chart.
+    # Keep this list scoped to the same actor/team as the task queryset above.
+    if actor_role == "all" or actor_role == "team":
+        chart_employees = list(
+            Employee.objects.filter(pk__in=[e["id"] for e in employees_list]).order_by("name")
+        )
+    elif actor_role == "employee":
+        chart_employees = list(Employee.objects.filter(pk=actor_id)) if str(actor_id).isdigit() else []
+    else:
+        chart_employees = []
+
+    employee_week_tracking = []
+    for chart_employee in chart_employees:
+        employee_tasks = [t for t in week_tasks if t.assigned_to_id == chart_employee.id]
+        for day in days:
+            day_tasks = [
+                t for t in employee_tasks
+                if (t.due_date and t.due_date.strftime("%Y-%m-%d") == day["date"])
+                or (not t.due_date and t.assigned_date and t.assigned_date.strftime("%Y-%m-%d") == day["date"])
+            ]
+            assigned = round(sum(float(t.allotted_time or 0) for t in day_tasks), 2)
+            employee_week_tracking.append({
+                "employee_id": chart_employee.id,
+                "employee_name": chart_employee.name,
+                "department": chart_employee.department or "",
+                "date": day["date"],
+                "day_name": day["day_name"],
+                "full_day_name": day["full_day_name"],
+                "is_sunday": day["is_sunday"],
+                "assigned_hours": assigned,
+                "target_hours": 0 if day["is_sunday"] else 8,
+                "task_count": len(day_tasks),
+                "tasks": [
+                    {"id": t.id, "task_id": t.task_id, "sub_task_id": t.sub_task_id,
+                     "task_name": t.task_name, "allotted_time": float(t.allotted_time or 0),
+                     "status": t.task_status, "priority": t.priority}
+                    for t in day_tasks
+                ],
+            })
+
     total_week_assigned = round(sum(d["assigned_hours"] for d in days), 2)
     single_week_hours = 48.0  # 6 working days * 8h
     team_week_hours = round(48.0 * (active_employees_count if is_aggregate else 1), 2)
@@ -713,6 +753,7 @@ def get_assigned_hours_tracking(request):
             "days": days,
         },
         "employees": employees_list,
+        "employee_week_tracking": employee_week_tracking,
         "is_tl": is_tl_user,
     })
 

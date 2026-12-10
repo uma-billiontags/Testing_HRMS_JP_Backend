@@ -42,7 +42,7 @@ class EmployeeSerializer(serializers.ModelSerializer):
     class Meta:
         model = Employee
         fields = [
-            "id", "name", "email", "department", "role",
+            "id", "name", "email", "department", "role", "team_lead_slot",
             "belong_to_admin", "belong_to_admin_name", "belong_to_admin_email",
             "belong_to_tl", "belong_to_tl_name"
         ]
@@ -58,7 +58,7 @@ class EmployeeCredentialSerializer(serializers.ModelSerializer):
         model = Employee
         fields = [
             "id", "employee_id", "name", "email", "password", "department",
-            "role", "belong_to_admin", "belong_to_admin_name", "belong_to_admin_email",
+            "role", "team_lead_slot", "belong_to_admin", "belong_to_admin_name", "belong_to_admin_email",
             "belong_to_tl", "belong_to_tl_name", "is_active", "created_at"
         ]
 
@@ -76,7 +76,7 @@ class EmployeeWriteSerializer(serializers.ModelSerializer):
         model = Employee
         fields = [
             "id", "employee_id", "name", "email", "password",
-            "department", "role", "belong_to_admin", "belong_to_tl", "is_active"
+            "department", "role", "team_lead_slot", "belong_to_admin", "belong_to_tl", "is_active"
         ]
         extra_kwargs = {
             "name": {"required": True},
@@ -122,11 +122,29 @@ class EmployeeWriteSerializer(serializers.ModelSerializer):
 
         role = attrs.get("role", getattr(self.instance, "role", ""))
         role_is_tl = role.strip().lower() in {"tl", "team lead"}
+        department = attrs.get("department", getattr(self.instance, "department", ""))
+        team_lead_slot = attrs.get("team_lead_slot", getattr(self.instance, "team_lead_slot", None))
         reporting_tl = attrs.get("belong_to_tl", getattr(self.instance, "belong_to_tl", None))
         reporting_admin = attrs.get("belong_to_admin", getattr(self.instance, "belong_to_admin", None))
 
         if role_is_tl and reporting_tl:
             raise serializers.ValidationError({"belong_to_tl": "A Team Lead must report directly to an Admin."})
+        if role_is_tl:
+            if not department:
+                raise serializers.ValidationError({"department": "Select a department for this Team Lead."})
+            if team_lead_slot not in (1, 2, 3):
+                raise serializers.ValidationError({"team_lead_slot": "Select TL-1, TL-2, or TL-3 for this department."})
+            occupied = Employee.objects.filter(
+                department__iexact=department,
+                team_lead_slot=team_lead_slot,
+                role__iregex=r"^(tl|team lead)$",
+            )
+            if self.instance:
+                occupied = occupied.exclude(pk=self.instance.pk)
+            if occupied.exists():
+                raise serializers.ValidationError({"team_lead_slot": f"TL-{team_lead_slot} is already assigned in this department."})
+        else:
+            attrs["team_lead_slot"] = None
         if reporting_tl:
             if role_is_tl:
                 raise serializers.ValidationError({"belong_to_tl": "A Team Lead cannot report to another Team Lead."})

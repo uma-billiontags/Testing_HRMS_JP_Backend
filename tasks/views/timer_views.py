@@ -20,7 +20,21 @@ from ..serializers import (
     TaskListSerializer, TimerSessionSerializer, TaskSubmitSerializer,
 )
 
-from .utils import _is_admin, _current_task_actor, _is_task_assignee, timezone_now
+from .utils import _is_admin, _current_task_actor, _is_task_assignee, timezone_now, _employee_is_checked_in
+
+
+def _external_request_pending_response(request, task):
+    if (
+        not _is_admin(request)
+        and task.department_request_status == Task.DepartmentRequestStatus.PENDING
+        and task.created_by_employee_id
+        and (task.created_by_employee.department or "").strip().casefold() != (task.department or "").strip().casefold()
+    ):
+        return Response(
+            {"detail": "This external task must be approved by the destination team lead before you can work on it."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    return None
 
 
 @api_view(["GET"])
@@ -83,16 +97,31 @@ def _lock_timer_owner(owner_filter):
     owner.__class__.objects.select_for_update().get(pk=owner.pk)
 
 
+def _checkin_required_response(request, kind):
+    if kind == "employee" and not _employee_is_checked_in(request):
+        return Response(
+            {"detail": "Check in before starting, pausing, resuming, or submitting task work."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    return None
+
+
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def start_task(request, pk):
     kind, actor = _current_task_actor(request)
     if actor is None:
         return Response({"detail": "Only employees or admins can start a timer."}, status=status.HTTP_403_FORBIDDEN)
+    checkin_response = _checkin_required_response(request, kind)
+    if checkin_response:
+        return checkin_response
 
     task = get_object_or_404(Task, pk=pk)
     if not (_is_admin(request) or _is_task_assignee(request, task)):
         return Response({"detail": "This task isn't assigned to you."}, status=status.HTTP_403_FORBIDDEN)
+    pending_request_response = _external_request_pending_response(request, task)
+    if pending_request_response:
+        return pending_request_response
 
     if task.task_status != Task.Status.NOT_STARTED:
         return Response({"detail": "This task has already been started. Use Resume instead."}, status=status.HTTP_400_BAD_REQUEST)
@@ -123,10 +152,16 @@ def pause_task(request, pk):
     kind, actor = _current_task_actor(request)
     if actor is None:
         return Response({"detail": "Only employees or admins can pause a timer."}, status=status.HTTP_403_FORBIDDEN)
+    checkin_response = _checkin_required_response(request, kind)
+    if checkin_response:
+        return checkin_response
 
     task = get_object_or_404(Task, pk=pk)
     if not (_is_admin(request) or _is_task_assignee(request, task)):
         return Response({"detail": "This task isn't assigned to you."}, status=status.HTTP_403_FORBIDDEN)
+    pending_request_response = _external_request_pending_response(request, task)
+    if pending_request_response:
+        return pending_request_response
 
     owner_filter = _get_task_owner_filter(request, task, kind, actor)
     session = TimerSession.objects.filter(task=task, end_time__isnull=True).first()
@@ -200,10 +235,16 @@ def resume_task(request, pk):
     kind, actor = _current_task_actor(request)
     if actor is None:
         return Response({"detail": "Only employees or admins can resume a timer."}, status=status.HTTP_403_FORBIDDEN)
+    checkin_response = _checkin_required_response(request, kind)
+    if checkin_response:
+        return checkin_response
 
     task = get_object_or_404(Task, pk=pk)
     if not (_is_admin(request) or _is_task_assignee(request, task)):
         return Response({"detail": "This task isn't assigned to you."}, status=status.HTTP_403_FORBIDDEN)
+    pending_request_response = _external_request_pending_response(request, task)
+    if pending_request_response:
+        return pending_request_response
 
     if task.task_status not in (Task.Status.PAUSED, Task.Status.REWORK_NEEDED, Task.Status.IN_PROGRESS):
         return Response({"detail": "This task isn't paused or in progress, so it can't be resumed."}, status=status.HTTP_400_BAD_REQUEST)
@@ -254,10 +295,16 @@ def submit_task(request, pk):
     kind, actor = _current_task_actor(request)
     if actor is None:
         return Response({"detail": "Only employees or admins can submit a task."}, status=status.HTTP_403_FORBIDDEN)
+    checkin_response = _checkin_required_response(request, kind)
+    if checkin_response:
+        return checkin_response
 
     task = get_object_or_404(Task, pk=pk)
     if not (_is_admin(request) or _is_task_assignee(request, task)):
         return Response({"detail": "This task isn't assigned to you."}, status=status.HTTP_403_FORBIDDEN)
+    pending_request_response = _external_request_pending_response(request, task)
+    if pending_request_response:
+        return pending_request_response
 
     resubmission_statuses = (Task.Status.SUBMITTED, Task.Status.RESUBMITTED)
     is_resubmission = task.task_status in resubmission_statuses

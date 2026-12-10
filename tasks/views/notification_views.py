@@ -56,6 +56,36 @@ def get_unread_notification_count(request):
     return Response({"unread_count": unread_count})
 
 
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def get_department_request_notification_count(request):
+    employee = _current_employee(request)
+    if not employee or (employee.role or "").strip().lower() not in {"tl", "team lead"}:
+        return Response({"count": 0})
+    count = Notification.objects.filter(
+        recipient_employee=employee,
+        event_type=Notification.EventType.REQUEST_CREATED,
+        is_read=False,
+        action_url__contains="/employee/departments?",
+    ).count()
+    return Response({"count": count})
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def mark_department_request_notifications_read(request):
+    employee = _current_employee(request)
+    if not employee or (employee.role or "").strip().lower() not in {"tl", "team lead"}:
+        return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
+    updated = Notification.objects.filter(
+        recipient_employee=employee,
+        event_type=Notification.EventType.REQUEST_CREATED,
+        is_read=False,
+        action_url__contains="/employee/departments?",
+    ).update(is_read=True)
+    return Response({"updated": updated})
+
+
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def mark_notification_read(request, pk):

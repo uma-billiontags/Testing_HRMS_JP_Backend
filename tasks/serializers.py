@@ -2,7 +2,7 @@
 
 from rest_framework import serializers
 from django.db.models import Q
-from .models import Task, TimerSession, TaskMaster, RecurringTaskDefinition, TaskAttachment, CorrectionRequest, Notification
+from .models import Task, TimerSession, RecurringTaskDefinition, TaskAttachment, Notification, TaskRequest, TaskRequestAttachment
 from django.core.validators import URLValidator
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
@@ -71,6 +71,7 @@ class TaskListSerializer(serializers.ModelSerializer):
     is_recurring = serializers.SerializerMethodField()
     approved_by_name = serializers.SerializerMethodField()
     created_by_name = serializers.SerializerMethodField()
+    department_request_decided_by_name = serializers.SerializerMethodField()
     attachments = TaskAttachmentSerializer(many=True, read_only=True)
 
     class Meta:
@@ -80,6 +81,8 @@ class TaskListSerializer(serializers.ModelSerializer):
             "assigned_to", "assigned_to_admin", "assigned_to_name", "assignee_role", "department_name",
             "assigned_by_name", "assigned_by_admin", "assigned_by_employee", "reporter_key",
             "created_by_admin", "created_by_employee",
+            "department_request_status", "department_request_decided_by", "department_request_recipient", "department_request_decided_at",
+            "department_request_decided_by_name",
             "priority", "start_date", "assigned_date", "due_date", "due_time", "allotted_time",
             "task_status", "total_time_taken", "remaining_or_over_time",
             "task_sheet_link", "employee_remarks", "submitted_date",
@@ -107,6 +110,9 @@ class TaskListSerializer(serializers.ModelSerializer):
     def get_created_by_name(self, obj):
         creator = obj.created_by_admin or obj.created_by_employee
         return creator.name if creator else None
+
+    def get_department_request_decided_by_name(self, obj):
+        return obj.department_request_decided_by.name if obj.department_request_decided_by_id else None
 
     def get_assigned_to_name(self, obj):
         return obj.assignee_name
@@ -166,7 +172,7 @@ class TaskAssignSerializer(serializers.ModelSerializer):
             "assigned_to": {"required": False},
             "assigned_to_admin": {"required": False},
             "priority": {"required": True},
-            "due_date": {"required": True},
+            "due_date": {"required": False},
             "allotted_time": {"required": True},
         }
 
@@ -224,25 +230,6 @@ class ReviewReworkSerializer(serializers.Serializer):
     admin_remarks = serializers.CharField(required=True, allow_blank=False)
 
 
-class CorrectionListSerializer(serializers.ModelSerializer):
-    """Used by the pending/approved/rejected correction list screens."""
-    task_id = serializers.CharField(source="session.task.task_id", read_only=True)
-    task_name = serializers.CharField(source="session.task.task_name", read_only=True)
-    employee_name = serializers.CharField(source="requested_by.name", read_only=True)
-    decided_by_name = serializers.SerializerMethodField()
-
-    class Meta:
-        model = CorrectionRequest
-        fields = [
-            "id", "task_id", "task_name", "employee_name", "reason",
-            "original_end_time", "requested_end_time", "status",
-            "admin_notes", "decided_by_name", "decided_at", "created_at",
-        ]
-
-    def get_decided_by_name(self, obj):
-        return obj.decided_by.name if obj.decided_by_id else None
-
-
 class TaskCreateAssignSerializer(serializers.ModelSerializer):
     """
     Combined create+assign in one shot. Same required fields as
@@ -261,7 +248,7 @@ class TaskCreateAssignSerializer(serializers.ModelSerializer):
             "assigned_to_admin": {"required": False},
             "priority": {"required": True},
             "start_date": {"required": False},
-            "due_date": {"required": True},
+            "due_date": {"required": False},
             "allotted_time": {"required": True},
         }
 
@@ -307,63 +294,6 @@ class TaskCreateAssignSerializer(serializers.ModelSerializer):
         elif self.validated_data.get("assigned_to"):
             self.validated_data["assigned_to_admin"] = None
         return super().save(**kwargs)
-
-
-class TaskMasterSerializer(serializers.ModelSerializer):
-    label = serializers.SerializerMethodField()
-
-    class Meta:
-        model = TaskMaster
-        fields = ["id", "project_name", "task_name", "default_hours", "is_active", "label"]
-
-    def get_label(self, obj):
-        total_minutes = round(float(obj.default_hours) * 60)
-        hours, minutes = divmod(total_minutes, 60)
-        if hours and minutes:
-            duration = f"{hours}h {minutes}m"
-        elif hours:
-            duration = f"{hours}h"
-        else:
-            duration = f"{minutes}m"
-        return f"{obj.task_name} - {duration}"
-
-
-class TaskMasterWriteSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = TaskMaster
-        fields = ["id", "project_name", "task_name", "default_hours", "is_active"]
-        extra_kwargs = {
-            "is_active": {"required": False},
-        }
-
-    def validate_project_name(self, value):
-        value = value.strip()
-        if not value:
-            raise serializers.ValidationError("Project name cannot be blank.")
-        return value
-
-    def validate_task_name(self, value):
-        value = value.strip()
-        if not value:
-            raise serializers.ValidationError("Task name cannot be blank.")
-        return value
-
-    def validate_default_hours(self, value):
-        if value <= 0:
-            raise serializers.ValidationError("Hours must be greater than 0.")
-        return value
-
-    def validate(self, attrs):
-        name = attrs.get("task_name", getattr(self.instance, "task_name", None))
-        hours = attrs.get("default_hours", getattr(self.instance, "default_hours", None))
-        qs = TaskMaster.objects.filter(task_name__iexact=name, default_hours=hours)
-        if self.instance:
-            qs = qs.exclude(pk=self.instance.pk)
-        if qs.exists():
-            raise serializers.ValidationError(
-                {"default_hours": f'"{name}" with {hours}hr already exists in the catalog.'}
-            )
-        return attrs
 
 
 class RecurringTaskDefinitionSerializer(serializers.ModelSerializer):
@@ -444,12 +374,15 @@ class NotificationSerializer(serializers.ModelSerializer):
     action_url = serializers.SerializerMethodField()
     task_id = serializers.SerializerMethodField()
     sub_task_id = serializers.SerializerMethodField()
+    task_db_id = serializers.SerializerMethodField()
+    is_task_in_user_workspace = serializers.SerializerMethodField()
 
     class Meta:
         model = Notification
         fields = [
             "id", "sender_name", "title", "message", "event_type",
-            "action_url", "task_id", "sub_task_id", "is_read", "created_at"
+            "action_url", "task_id", "sub_task_id", "task_db_id",
+            "is_task_in_user_workspace", "is_read", "created_at"
         ]
 
     def _get_notification_task(self, obj):
@@ -492,12 +425,41 @@ class NotificationSerializer(serializers.ModelSerializer):
         task = self._get_notification_task(obj)
         return task.task_id if task else None
 
+    def get_task_db_id(self, obj):
+        task = self._get_notification_task(obj)
+        return task.pk if task else None
+
+    def get_is_task_in_user_workspace(self, obj):
+        task = self._get_notification_task(obj)
+        if not task:
+            return True
+        if obj.recipient_employee_id:
+            emp = obj.recipient_employee
+            if (
+                task.assigned_to_id == emp.id
+                or task.created_by_employee_id == emp.id
+                or task.assigned_by_employee_id == emp.id
+            ):
+                return True
+            is_tl = (emp.role or "").strip().lower() in {"tl", "team lead"}
+            return bool(is_tl and task.assigned_to_id and task.assigned_to.belong_to_tl_id == emp.id)
+        if obj.recipient_admin_id:
+            adm_id = obj.recipient_admin_id
+            return (
+                task.assigned_to_admin_id == adm_id
+                or task.created_by_admin_id == adm_id
+                or task.assigned_by_admin_id == adm_id
+            )
+        return False
+
     def get_action_url(self, obj):
         task = self._get_notification_task(obj)
         if not task:
             return obj.action_url
 
         saved_url = obj.action_url or ""
+        if "/employee/departments" in saved_url or "activity=request" in saved_url:
+            return saved_url
         is_team_context = "/employee/team_tasks" in saved_url
         is_recurring_context = "/employee/recurring_tasks" in saved_url
 
@@ -532,3 +494,197 @@ class NotificationSerializer(serializers.ModelSerializer):
                 return f"/employee/team_tasks?{task_query}"
             return f"/employee/normal_tasks?{task_query}"
         return obj.action_url
+
+
+class TaskRequestSerializer(serializers.ModelSerializer):
+    task_id_label = serializers.CharField(source="task.task_id", read_only=True)
+    task_sub_task_id = serializers.CharField(source="task.sub_task_id", read_only=True)
+    task_name = serializers.CharField(source="task.task_name", read_only=True)
+    created_by_name = serializers.SerializerMethodField()
+    created_by_role = serializers.SerializerMethodField()
+    created_by_department = serializers.SerializerMethodField()
+    recipient_name = serializers.SerializerMethodField()
+    recipient_role = serializers.SerializerMethodField()
+    attachment_url = serializers.SerializerMethodField()
+    response_attachment_url = serializers.SerializerMethodField()
+    attachments = serializers.SerializerMethodField()
+    response_attachments = serializers.SerializerMethodField()
+    history = serializers.SerializerMethodField()
+    rework_count = serializers.SerializerMethodField()
+    awaiting_response = serializers.SerializerMethodField()
+    response_content = serializers.SerializerMethodField()
+    responded_at = serializers.SerializerMethodField()
+
+    class Meta:
+        model = TaskRequest
+        fields = [
+            "id",
+            "task",
+            "task_id_label",
+            "task_sub_task_id",
+            "task_name",
+            "created_by_admin",
+            "created_by_employee",
+            "created_by_name",
+            "created_by_role",
+            "created_by_department",
+            "recipient_department",
+            "recipient_admin",
+            "recipient_employee",
+            "recipient_name",
+            "recipient_role",
+            "content",
+            "attachment_name",
+            "attachment_size",
+            "attachment_url",
+            "attachments",
+            "response_content",
+            "response_attachment_name",
+            "response_attachment_size",
+            "response_attachment_url",
+            "response_attachments",
+            "history",
+            "rework_count",
+            "awaiting_response",
+            "responded_at",
+            "decision_status",
+            "rejection_reason",
+            "decided_by_employee",
+            "decided_by_admin",
+            "decided_at",
+            "created_at",
+            "updated_at",
+        ]
+
+    def get_created_by_name(self, obj):
+        return obj.created_by_name
+
+    def get_created_by_role(self, obj):
+        return obj.created_by_role
+
+    def get_created_by_department(self, obj):
+        return obj.created_by_department
+
+    def get_recipient_name(self, obj):
+        return obj.recipient_name
+
+    def get_recipient_role(self, obj):
+        return obj.recipient_role
+
+    def _resolve_file_url(self, file_field):
+        if not file_field:
+            return ""
+        import os
+        from django.conf import settings
+        local_path = os.path.join(settings.MEDIA_ROOT, file_field.name)
+        if os.path.exists(local_path):
+            return f"{settings.MEDIA_URL}{file_field.name}"
+        try:
+            return file_field.url
+        except Exception:
+            return f"{settings.MEDIA_URL}{file_field.name}"
+
+    def _serialize_file_entry(self, obj, kind):
+        import os
+        entries = []
+        for f_obj in obj.files.all():
+            if f_obj.kind != kind or f_obj.round_id is not None:
+                continue
+            fname = f_obj.name or (os.path.basename(f_obj.file.name) if f_obj.file else "attachment")
+            entries.append({
+                "id": f_obj.id,
+                "name": fname,
+                "size": f_obj.size or 0,
+                "url": self._resolve_file_url(f_obj.file),
+                "is_legacy": False,
+            })
+        if not entries:
+            if kind == TaskRequestAttachment.Kind.REQUEST and obj.attachment:
+                fname = obj.attachment_name or os.path.basename(obj.attachment.name)
+                entries.append({
+                    "id": None,
+                    "name": fname,
+                    "size": obj.attachment_size or 0,
+                    "url": self._resolve_file_url(obj.attachment),
+                    "is_legacy": True,
+                })
+            elif kind == TaskRequestAttachment.Kind.RESPONSE and obj.response_attachment:
+                fname = obj.response_attachment_name or os.path.basename(obj.response_attachment.name)
+                entries.append({
+                    "id": None,
+                    "name": fname,
+                    "size": obj.response_attachment_size or 0,
+                    "url": self._resolve_file_url(obj.response_attachment),
+                    "is_legacy": True,
+                })
+        return entries
+
+    def get_attachments(self, obj):
+        return self._serialize_file_entry(obj, TaskRequestAttachment.Kind.REQUEST)
+
+    def get_response_attachments(self, obj):
+        latest_round = obj.rounds.order_by("-round_number").first()
+        if latest_round:
+            return self._serialize_round_files(latest_round, TaskRequestAttachment.Kind.RESPONSE)
+        return self._serialize_file_entry(obj, TaskRequestAttachment.Kind.RESPONSE)
+
+    def _serialize_round_files(self, round_obj, kind):
+        import os
+        return [{
+            "id": f_obj.id,
+            "name": f_obj.name or (os.path.basename(f_obj.file.name) if f_obj.file else "attachment"),
+            "size": f_obj.size or 0,
+            "url": self._resolve_file_url(f_obj.file),
+            "is_legacy": False,
+        } for f_obj in round_obj.files.all() if f_obj.kind == kind]
+
+    def get_history(self, obj):
+        entries = [{
+            "round_number": 0,
+            "rework_content": "",
+            "rework_attachments": [],
+            "response_content": obj.response_content,
+            "response_attachments": self._serialize_file_entry(obj, TaskRequestAttachment.Kind.RESPONSE),
+            "responded_at": obj.responded_at,
+        }]
+        entries.extend([{
+            "round_number": round_obj.round_number,
+            "rework_content": round_obj.rework_content,
+            "rework_attachments": self._serialize_round_files(round_obj, TaskRequestAttachment.Kind.REWORK),
+            "response_content": round_obj.response_content,
+            "response_attachments": self._serialize_round_files(round_obj, TaskRequestAttachment.Kind.RESPONSE),
+            "responded_at": round_obj.responded_at,
+        } for round_obj in obj.rounds.order_by("round_number")])
+        return entries
+
+    def get_rework_count(self, obj):
+        return obj.rounds.count()
+
+    def get_awaiting_response(self, obj):
+        latest_round = obj.rounds.order_by("-round_number").first()
+        if latest_round:
+            return not bool(
+                latest_round.response_content.strip()
+                or latest_round.responded_at
+                or latest_round.files.filter(kind=TaskRequestAttachment.Kind.RESPONSE).exists()
+            )
+        return not bool(
+            obj.response_content.strip()
+            or obj.responded_at
+            or obj.files.filter(kind=TaskRequestAttachment.Kind.RESPONSE, round__isnull=True).exists()
+            or obj.response_attachment
+        )
+
+    def get_response_content(self, obj):
+        latest_round = obj.rounds.order_by("-round_number").first()
+        return latest_round.response_content if latest_round else obj.response_content
+
+    def get_responded_at(self, obj):
+        latest_round = obj.rounds.order_by("-round_number").first()
+        return latest_round.responded_at if latest_round else obj.responded_at
+
+    def get_attachment_url(self, obj):
+        return self._resolve_file_url(obj.attachment)
+
+    def get_response_attachment_url(self, obj):
+        return self._resolve_file_url(obj.response_attachment)

@@ -8,19 +8,24 @@ from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from accounts.models import Employee, Admin
-from ..models import Task, TaskMaster, TaskAttachment, Notification, TaskProject
+from ..models import Task, TaskAttachment, Notification, TaskProject
 from ..serializers import (
     TaskListSerializer, TaskCreateSerializer, TaskAssignSerializer,
-    TaskCreateAssignSerializer, TaskMasterSerializer, TaskMasterWriteSerializer,
+    TaskCreateAssignSerializer,
     TaskAttachmentSerializer
 )
 from ..activity import ActivityLog, log_activity
-from ..notification_utils import send_notification, task_notification_url
+from ..notification_utils import (
+    send_notification, task_notification_url, department_task_notification_url,
+    notify_department_request_created,
+)
 from django.db import transaction
+from django.utils import timezone
 import math
 from .utils import (
     _is_admin, _current_employee, _is_tl, _can_manage_tasks,
-    _owns_task_for_management, task_list_queryset, _current_task_actor
+    _owns_task_for_management, task_list_queryset, _current_task_actor,
+    _employee_is_checked_in,
 )
 
 
@@ -44,7 +49,6 @@ def parse_due_time(time_str):
 def create_task(request):
     if not _is_admin(request):
         return Response({"detail": "Only admins can create tasks."}, status=status.HTTP_403_FORBIDDEN)
-
     serializer = TaskCreateSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
 
@@ -103,7 +107,6 @@ def assign_task(request, pk):
 def create_and_assign_task(request):
     if not _is_admin(request):
         return Response({"detail": "Only admins can create tasks."}, status=status.HTTP_403_FORBIDDEN)
-
     serializer = TaskCreateAssignSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
 
@@ -157,12 +160,18 @@ def get_departments_overview(request):
     """
     from ..models import get_department_prefix
     from accounts.views import _get_all_active_departments
+    if not (_is_admin(request) or _is_tl(request)):
+        return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
     all_depts = _get_all_active_departments()
 
     data = []
     for dept in all_depts:
         employees_qs = Employee.objects.filter(department=dept, is_active=True)
-        tl_names = list(employees_qs.filter(role__in=["Team Lead", "TL"]).values_list("name", flat=True))
+        tl_names = list(
+            employees_qs.filter(role__iregex=r"^(tl|team lead)$")
+            .order_by("name")
+            .values_list("name", flat=True)
+        )
         tasks_qs = Task.objects.filter(department=dept)
         total_tasks = tasks_qs.count()
 
@@ -243,9 +252,10 @@ def get_department_projects(request):
         dept = str(request.data.get("department") or "").strip()
         project_name = str(request.data.get("project_name") or "").strip()
         project_mode = str(request.data.get("mode") or "normal").strip().lower()
+        workspace_scope = str(request.data.get("workspace_scope") or "mine").strip().lower()
         if not dept or not project_name:
             return Response({"detail": "Department and project name are required."}, status=status.HTTP_400_BAD_REQUEST)
-        if employee and dept.casefold() != (employee.department or "").strip().casefold():
+        if employee and dept.casefold() != (employee.department or "").strip().casefold() and not (_is_tl(request) and workspace_scope in {"department", "department_mine"}):
             return Response({"detail": "You can only create projects in your own department."}, status=status.HTTP_403_FORBIDDEN)
         if project_mode not in (TaskProject.Mode.NORMAL, TaskProject.Mode.RECURRING):
             return Response({"detail": "Mode must be normal or recurring."}, status=status.HTTP_400_BAD_REQUEST)
@@ -342,15 +352,24 @@ def get_department_projects(request):
     if not dept:
         return Response({"detail": "Department parameter is required."}, status=status.HTTP_400_BAD_REQUEST)
 
-    tasks_qs = Task.objects.all() if scope == "team" else Task.objects.filter(department=dept)
+    tasks_qs = Task.objects.filter(department__iexact=dept)
     if scope == "team":
         if not _is_tl(request):
             return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
         from django.db.models import Q
         current_tl = _current_employee(request)
         tasks_qs = tasks_qs.filter(
-            Q(assigned_to__belong_to_tl=current_tl, assigned_to__is_active=True)
+            assigned_to__belong_to_tl=current_tl,
+            assigned_to__is_active=True,
         )
+    elif scope == "department":
+        if not (_is_admin(request) or _is_tl(request)):
+            return Response({"detail": "Department task access is restricted to admins and team leads."}, status=status.HTTP_403_FORBIDDEN)
+        tasks_qs = Task.objects.filter(department__iexact=dept)
+    elif scope == "department_mine":
+        if not _is_tl(request):
+            return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
+        tasks_qs = Task.objects.filter(department__iexact=dept, created_by_employee=_current_employee(request))
     elif not _is_admin(request):
         employee = _current_employee(request)
         if employee is None:
@@ -371,9 +390,11 @@ def get_department_projects(request):
     # Empty projects have no task rows to derive their names from. Include
     # persisted project records for the admin workspace so they survive reloads.
     employee = _current_employee(request)
-    if _is_admin(request) or employee:
+    if _is_admin(request) or scope in {"department", "department_mine"}:
         saved_projects = TaskProject.objects.filter(department=dept)
-        if not _is_admin(request):
+        if not _is_admin(request) and scope == "department_mine":
+            saved_projects = saved_projects.filter(created_by_employee=employee)
+        elif not _is_admin(request) and scope != "department":
             saved_projects = saved_projects.filter(created_by_employee=employee)
         if mode in (TaskProject.Mode.NORMAL, TaskProject.Mode.RECURRING):
             saved_projects = saved_projects.filter(mode=mode)
@@ -457,6 +478,7 @@ def get_project_tasks(request):
     mode = request.query_params.get("mode", "all").strip().lower()
     bucket = request.query_params.get("bucket", "all").strip().lower()
     scope = request.query_params.get("scope", "mine").strip().lower()
+    outcome_status = request.query_params.get("outcome_status", "").strip().lower()
     notification_task_id = request.query_params.get("task_id", "")
     notification_task_q = Q(pk=int(notification_task_id)) if notification_task_id.isdigit() else Q(pk__isnull=True)
 
@@ -465,16 +487,77 @@ def get_project_tasks(request):
         generate_recurring_tasks()
 
     qs = task_list_queryset()
-    if not _is_admin(request):
+    if _is_admin(request) and scope in {"department", "department_mine", "department_requests"}:
+        if scope in {"department_requests", "department_mine"}:
+            return Response({"detail": "This task scope is only available to team leads."}, status=status.HTTP_403_FORBIDDEN)
+        qs = qs.filter(department__iexact=department)
+    elif not _is_admin(request):
         employee = _current_employee(request)
         if employee is None:
             return Response([], status=status.HTTP_200_OK)
-        if scope == "team":
-            from .utils import _is_tl
+        if scope == "department_requests":
+            if not _is_tl(request):
+                return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
+            request_status = request.query_params.get("request_status", "pending").strip().lower()
+            if request_status not in {"pending", "rejected"}:
+                return Response({"detail": "Request status must be pending or rejected."}, status=status.HTTP_400_BAD_REQUEST)
+            if department.casefold() != (employee.department or "").strip().casefold():
+                return Response({"detail": "You can only view requests for your department."}, status=status.HTTP_403_FORBIDDEN)
+            if request_status == "pending":
+                from tasks.notification_utils import route_pending_department_requests
+                route_pending_department_requests(employee.department)
+            if request_status == "pending":
+                qs = qs.filter(
+                    department__iexact=employee.department,
+                    department_request_status=request_status,
+                    department_request_recipient=employee,
+                    assigned_to__isnull=False,
+                    created_by_employee__isnull=False,
+                ).exclude(created_by_employee__department__iexact=employee.department)
+            else:
+                # Rejected requests return to the originating TL's department
+                # and are visible to the TL who created the request.
+                qs = qs.filter(
+                    department_request_status=request_status,
+                    created_by_employee=employee,
+                ).exclude(created_by_employee__department__iexact=F("department"))
+        elif scope == "department":
+            if not _is_tl(request):
+                return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
+            if not department:
+                return Response({"detail": "Department is required."}, status=status.HTTP_400_BAD_REQUEST)
+            qs = qs.filter(department__iexact=department)
+        elif scope == "department_mine":
+            if not _is_tl(request):
+                return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
+            if not department:
+                return Response({"detail": "Department is required."}, status=status.HTTP_400_BAD_REQUEST)
+            if outcome_status:
+                if outcome_status not in {"approved", "rejected"}:
+                    return Response({"detail": "Outcome status must be approved or rejected."}, status=status.HTTP_400_BAD_REQUEST)
+                qs = qs.filter(
+                    # Outcomes stay under the department the request targeted.
+                    # The logged-in TL is still restricted to requests they created.
+                    department__iexact=department,
+                    created_by_employee=employee,
+                    department_request_status=outcome_status,
+                ).exclude(created_by_employee__department__iexact=F("department"))
+            else:
+                qs = qs.filter(department__iexact=department, created_by_employee=employee).exclude(
+                    department_request_status=Task.DepartmentRequestStatus.REJECTED
+                )
+        elif scope == "team":
             if not _is_tl(request):
                 return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
             qs = qs.filter(
-                Q(assigned_to__belong_to_tl=employee, assigned_to__is_active=True)
+                Q(assigned_to=employee)
+                | Q(assigned_to__belong_to_tl=employee, assigned_to__is_active=True)
+                | Q(
+                    created_by_employee=employee,
+                    assigned_to__isnull=True,
+                    assigned_to_admin__isnull=True,
+                    department__iexact=department,
+                )
             )
         else:
             if _is_tl(request):
@@ -496,10 +579,22 @@ def get_project_tasks(request):
         )
     else:
         qs = qs.order_by("-assigned_date", "-id")
+    if not _is_admin(request) and scope not in {"department_requests", "department_mine"} and bucket != "external":
+        # A cross-department task is only part of the employee's workload once
+        # the destination TL approves it. Pending requests live in External
+        # Task, while rejected requests remain visible only in creator outcomes.
+        rejected_external_q = Q(
+            department_request_status=Task.DepartmentRequestStatus.REJECTED,
+            created_by_employee__isnull=False,
+        ) & ~Q(created_by_employee__department__iexact=F("department"))
+        qs = qs.exclude(
+            Q(department_request_status=Task.DepartmentRequestStatus.PENDING)
+            | rejected_external_q
+        )
     # Employee personal workspaces follow task ownership across departments;
     # filtering by the employee's current department can hide a task that was
     # correctly assigned to them (for example after a department change).
-    if department and scope != "team" and _is_admin(request):
+    if department and scope not in {"team", "department", "department_mine", "department_requests"} and _is_admin(request):
         qs = qs.filter(department=department)
     if project_name:
         if project_name == "General Tasks":
@@ -512,6 +607,14 @@ def get_project_tasks(request):
     elif mode == "recurring":
         qs = qs.filter(recurring_source__isnull=False)
 
+    external_task_q = Q(
+        department_request_status=Task.DepartmentRequestStatus.APPROVED,
+        created_by_employee__isnull=False,
+    ) & ~Q(created_by_employee__department__iexact=F("department"))
+    approved_external_task_q = Q(
+        department_request_status=Task.DepartmentRequestStatus.APPROVED,
+        created_by_employee__isnull=False,
+    ) & ~Q(created_by_employee__department__iexact=F("department"))
     if bucket == "active":
         qs = qs.filter(~Q(task_status__in=[
             Task.Status.SUBMITTED,
@@ -537,8 +640,111 @@ def get_project_tasks(request):
         qs = qs.filter(Q(task_status=Task.Status.COMPLETED) | notification_task_q)
     elif bucket == "backlog":
         qs = qs.filter(Q(assigned_to__isnull=True, assigned_to_admin__isnull=True) | notification_task_q)
+    elif bucket == "external":
+        qs = qs.filter(external_task_q)
+
+    if bucket != "external" and scope == "department_mine" and not outcome_status:
+        # Keep the originating TL's pending request visible on their board;
+        # once approved, external work moves to the assignee's External tab.
+        qs = qs.exclude(approved_external_task_q)
+    elif bucket != "external" and scope not in {"department_requests", "department_mine"}:
+        qs = qs.exclude(external_task_q)
 
     return Response(TaskListSerializer(qs, many=True).data)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def decide_department_request(request, pk):
+    """Approve or reject a task request sent to the current TL's department."""
+    decision = str(request.data.get("decision") or "").strip().lower()
+    if decision not in {"approve", "reject"}:
+        return Response({"detail": "Decision must be approve or reject."}, status=status.HTTP_400_BAD_REQUEST)
+    if not _is_tl(request):
+        return Response({"detail": "Only a team lead can decide department requests."}, status=status.HTTP_403_FORBIDDEN)
+
+    employee = _current_employee(request)
+    with transaction.atomic():
+        task = get_object_or_404(Task.objects.select_for_update(), pk=pk)
+        creator = task.created_by_employee
+        if (
+            not creator
+            or not task.assigned_to_id
+            or not task.department
+            or task.department.strip().casefold() != (employee.department or "").strip().casefold()
+            or (creator.department or "").strip().casefold() == task.department.strip().casefold()
+            or task.department_request_recipient_id != employee.id
+        ):
+            return Response({"detail": "This task is not a request for your department."}, status=status.HTTP_403_FORBIDDEN)
+        if task.department_request_status != Task.DepartmentRequestStatus.PENDING:
+            return Response({"detail": "This department request has already been decided."}, status=status.HTTP_409_CONFLICT)
+
+        task.department_request_status = (
+            Task.DepartmentRequestStatus.APPROVED
+            if decision == "approve"
+            else Task.DepartmentRequestStatus.REJECTED
+        )
+        task.department_request_decided_by = employee
+        task.department_request_decided_at = timezone.now()
+        if decision == "reject":
+            if task.recurring_source_id:
+                definition = task.recurring_source
+                definition.assigned_to = None
+                definition.assigned_to_admin = None
+                definition.save(update_fields=["assigned_to", "assigned_to_admin"])
+                definition.generated_tasks.filter(
+                    task_status=Task.Status.NOT_STARTED,
+                    generated_for_date__gte=timezone.localdate(),
+                ).exclude(pk=task.pk).update(
+                    assigned_to=None,
+                    assigned_to_admin=None,
+                    department_request_status=Task.DepartmentRequestStatus.REJECTED,
+                    department_request_decided_by=employee,
+                    department_request_recipient=employee,
+                    department_request_decided_at=task.department_request_decided_at,
+                )
+        task.save(update_fields=[
+            "department_request_status", "department_request_decided_by",
+            "department_request_decided_at", "last_activity",
+        ])
+        log_activity(
+            task,
+            request.user,
+            ActivityLog.Action.EDITED,
+            details={"department_request_decision": decision, "decided_by": employee.name},
+        )
+
+    event_type = (
+        Notification.EventType.REQUEST_APPROVED
+        if decision == "approve"
+        else Notification.EventType.REQUEST_REJECTED
+    )
+    decision_label = "approved" if decision == "approve" else "rejected"
+    action_url = department_task_notification_url(
+        task,
+        view="all",
+        department=task.department,
+        tab="approved_requests" if decision == "approve" else "rejected_requests",
+    )
+    send_notification(
+        recipient=creator,
+        title=f"Department task request {decision_label}",
+        message=f"{employee.name} {decision_label} your request for '{task.task_name}'.",
+        event_type=event_type,
+        action_url=action_url,
+        sender_name=employee.name,
+    )
+    if decision == "approve" and task.assigned_to_id:
+        assignee_task_path = "/employee/recurring_tasks" if task.recurring_source_id else "/employee/normal_tasks"
+        send_notification(
+            recipient=task.assigned_to,
+            title="External task approved",
+            message=f"Your external task '{task.task_name}' was approved and is ready to work on.",
+            event_type=Notification.EventType.TASK_ASSIGNED,
+            action_url=f"{assignee_task_path}?tab=external&task={task.pk}",
+            sender_name=employee.name,
+        )
+    return Response(TaskListSerializer(task).data, status=status.HTTP_200_OK)
 
 
 @api_view(["POST"])
@@ -555,6 +761,9 @@ def quick_create_task(request):
     from django.db.models import Q
     from accounts.models import Admin, Employee
 
+    if not _is_admin(request) and not _employee_is_checked_in(request):
+        return Response({"detail": "Check in before creating a task."}, status=status.HTTP_403_FORBIDDEN)
+
     task_name = str(request.data.get("task_name") or "").strip()
     if not task_name:
         return Response({"detail": "Task name is required."}, status=status.HTTP_400_BAD_REQUEST)
@@ -567,19 +776,16 @@ def quick_create_task(request):
     assigned_to_admin_id = request.data.get("assigned_to_admin")
     current_employee = _current_employee(request)
     workspace_scope = str(request.data.get("workspace_scope") or "mine").strip().lower()
+    if workspace_scope in {"department", "department_mine"} and not _is_tl(request):
+        return Response({"detail": "Only team leads can create tasks on another department board."}, status=status.HTTP_403_FORBIDDEN)
     # Tasks created from an employee's personal workspace must belong to that
     # employee, regardless of any client-supplied assignee. Team Leads can
-    # still delegate when creating from their explicit team workspace.
-    if current_employee and (not _is_tl(request) or workspace_scope != "team"):
+    # delegate from their team or department workspaces, and department tasks
+    # may remain unassigned until an assignee is selected.
+    if current_employee and (not _is_tl(request) or workspace_scope not in {"team", "department", "department_mine"}):
         assigned_to_id = current_employee.id
         assigned_to_admin_id = None
-    elif current_employee and _is_tl(request) and not assigned_to_id and not assigned_to_admin_id:
-        # A TL creating in the team workspace can delegate to a selected
-        # direct report; with no selection, keep the task assigned to them.
-        assigned_to_id = current_employee.id
     start_date = request.data.get("start_date") or None
-    if not start_date:
-        start_date = timezone.localdate()
     due_date = request.data.get("due_date") or None
     due_time = parse_due_time(request.data.get("due_time"))
     task_details = str(request.data.get("task_details") or "").strip()
@@ -614,13 +820,21 @@ def quick_create_task(request):
         if assigned_to_admin_id:
             return Response({"detail": "Team Leads can only assign tasks to their direct reports."}, status=status.HTTP_400_BAD_REQUEST)
         if assigned_to_id:
-            # A TL may self-assign from their personal Tasks workspace. Team
-            # delegation remains limited to active direct reports.
-            emp = Employee.objects.filter(pk=assigned_to_id, is_active=True).filter(
-                Q(pk=current_tl.id) | Q(belong_to_tl=current_tl)
-            ).first()
-            if emp is None:
-                return Response({"detail": "You can assign tasks to yourself or your active direct reports."}, status=status.HTTP_403_FORBIDDEN)
+            if workspace_scope in {"department", "department_mine"}:
+                if not department:
+                    return Response({"detail": "Select the destination department."}, status=status.HTTP_400_BAD_REQUEST)
+                emp = Employee.objects.filter(
+                    pk=assigned_to_id, is_active=True, department__iexact=department
+                ).first()
+                if emp is None:
+                    return Response({"detail": "Choose an active employee from the selected department."}, status=status.HTTP_403_FORBIDDEN)
+            else:
+                # Team delegation remains limited to self and direct reports.
+                emp = Employee.objects.filter(pk=assigned_to_id, is_active=True).filter(
+                    Q(pk=current_tl.id) | Q(belong_to_tl=current_tl)
+                ).first()
+                if emp is None:
+                    return Response({"detail": "You can assign tasks to yourself or your active direct reports."}, status=status.HTTP_403_FORBIDDEN)
         target_admin = None
 
     if emp and not department:
@@ -667,6 +881,11 @@ def quick_create_task(request):
         assigned_by_employee=assigned_by_employee,
         created_by_admin=request.user.instance if _is_admin(request) else None,
         created_by_employee=None if _is_admin(request) else request.user.instance,
+        department_request_status=(
+            Task.DepartmentRequestStatus.PENDING
+            if current_employee and emp and department.casefold() != (current_employee.department or "").strip().casefold()
+            else Task.DepartmentRequestStatus.NOT_REQUESTED
+        ),
         start_date=start_date,
         assigned_date=timezone.localdate(),
         due_date=due_date,
@@ -682,7 +901,8 @@ def quick_create_task(request):
         details={"assigned_to": task.assignee_name, "priority": task.priority},
     )
     assignee = task.assigned_to or task.assigned_to_admin
-    if assignee:
+    notify_department_request_created(task)
+    if assignee and task.department_request_status != Task.DepartmentRequestStatus.PENDING:
         sender = getattr(request.user.instance, "name", "Management")
         send_notification(
             recipient=assignee,
@@ -704,13 +924,25 @@ def get_all_employees(request):
     department = request.query_params.get("department")
     scope = request.query_params.get("scope", "").strip().lower()
     if scope == "team":
-        from .utils import _is_tl, _current_employee
         if not _is_tl(request):
             return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
         employees = employees.filter(belong_to_tl=_current_employee(request), is_active=True)
+    elif scope in {"department", "department_mine"}:
+        if not _is_tl(request):
+            return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
+        if not department:
+            return Response({"detail": "Department is required."}, status=status.HTTP_400_BAD_REQUEST)
+        employees = employees.filter(department__iexact=department, is_active=True)
     if department:
         employees = employees.filter(department=department)
-    data = [{"id": e.id, "name": e.name, "department": e.department} for e in employees]
+    employees = employees.order_by("name", "id")
+    data = [{
+        "id": e.id,
+        "name": e.name,
+        "department": e.department,
+        "role": e.role,
+        "team_lead_slot": e.team_lead_slot,
+    } for e in employees]
     return Response(data)
 
 
@@ -770,12 +1002,16 @@ def get_all_reporters(request):
             "key": f"admin_{a.id}",
         })
     for employee in team_leads:
+        slot_label = f"TL - {employee.team_lead_slot}: " if employee.team_lead_slot else "TL: "
+        department_label = f" ({employee.department})" if employee.department else ""
         reporters.append({
             "id": employee.id,
             "name": employee.name,
             "type": "tl",
             "role": "Team Lead",
-            "label": f"{employee.name} (TL)",
+            "department": employee.department,
+            "team_lead_slot": employee.team_lead_slot,
+            "label": f"{slot_label}{employee.name}{department_label}",
             "key": f"tl_{employee.id}",
         })
     for employee in reporting_employees:
@@ -799,41 +1035,6 @@ def get_admin_my_tasks(request):
     tasks = task_list_queryset().filter(assigned_to_admin=admin)
     return Response(TaskListSerializer(tasks, many=True).data)
 
-@api_view(["GET", "POST"])
-@permission_classes([IsAuthenticated])
-def task_master_view(request):
-    """GET /api/tasks/task_master/ and POST /api/tasks/task_master/"""
-    if request.method == "GET":
-        items = TaskMaster.objects.filter(is_active=True).order_by("project_name", "task_name")
-        return Response(TaskMasterSerializer(items, many=True).data)
-
-    if not _can_manage_tasks(request):
-        return Response({"detail": "Only admins or team leads can manage task catalog."}, status=status.HTTP_403_FORBIDDEN)
-
-    serializer = TaskMasterWriteSerializer(data=request.data)
-    serializer.is_valid(raise_exception=True)
-    obj = serializer.save()
-    return Response(TaskMasterSerializer(obj).data, status=status.HTTP_201_CREATED)
-
-
-@api_view(["DELETE", "PATCH"])
-@permission_classes([IsAuthenticated])
-def task_master_detail_view(request, pk):
-    """DELETE /api/tasks/task_master/<int:pk>/"""
-    if not _can_manage_tasks(request):
-        return Response({"detail": "Only admins or team leads can manage task catalog."}, status=status.HTTP_403_FORBIDDEN)
-    item = get_object_or_404(TaskMaster, pk=pk)
-    if request.method == "DELETE":
-        item.is_active = False
-        item.save(update_fields=["is_active"])
-        return Response(status=status.HTTP_204_NO_CONTENT)
-    elif request.method == "PATCH":
-        serializer = TaskMasterWriteSerializer(item, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
-        obj = serializer.save()
-        return Response(TaskMasterSerializer(obj).data)
-
-
 @api_view(["PATCH", "PUT"])
 @permission_classes([IsAuthenticated])
 def edit_task(request, pk):
@@ -852,6 +1053,43 @@ def edit_task(request, pk):
             actor_kind == "employee" and task.created_by_employee_id == actor.id
         )
         data = request.data
+
+        is_department_request = bool(
+            actor_kind == "employee"
+            and _is_tl(request)
+            and task.assigned_to_id
+            and task.department
+            and task.department.casefold() == (actor.department or "").strip().casefold()
+            and task.created_by_employee_id
+            and (task.created_by_employee.department or "").strip().casefold() != task.department.casefold()
+        )
+        if is_department_request:
+            if set(data.keys()) != {"assigned_to"}:
+                return Response({"detail": "Receiving team leads may only change the assignee of a department request."}, status=status.HTTP_403_FORBIDDEN)
+            target_employee = Employee.objects.filter(
+                pk=data.get("assigned_to"),
+                is_active=True,
+                department__iexact=task.department,
+            ).first()
+            if target_employee is None:
+                return Response({"detail": "Choose an active employee from the task department."}, status=status.HTTP_400_BAD_REQUEST)
+
+            with transaction.atomic():
+                task.assigned_to = target_employee
+                task.assigned_to_admin = None
+                if task.recurring_source_id:
+                    definition = task.recurring_source
+                    definition.assigned_to = target_employee
+                    definition.assigned_to_admin = None
+                    definition.save(update_fields=["assigned_to", "assigned_to_admin"])
+                    definition.generated_tasks.filter(
+                        task_status=Task.Status.NOT_STARTED,
+                        generated_for_date__gte=timezone.localdate(),
+                    ).exclude(pk=task.pk).update(assigned_to=target_employee, assigned_to_admin=None)
+                task.save(update_fields=["assigned_to", "assigned_to_admin", "last_activity"])
+                log_activity(task, request.user, ActivityLog.Action.ASSIGNED, details={"assigned_to": target_employee.name, "department_request": True})
+            return Response(TaskListSerializer(task).data, status=status.HTTP_200_OK)
+
         # Only the author may edit task details. The assigned employee may
         # update status as they work; comments use the separate comments API.
         if not is_creator and not (
@@ -938,6 +1176,21 @@ def edit_task(request, pk):
             except (ValueError, TypeError, Exception):
                 pass
 
+        is_cross_department_task = bool(
+            task.created_by_employee_id
+            and task.department
+            and (task.created_by_employee.department or "").strip().casefold() != task.department.strip().casefold()
+        )
+        notify_destination_leads = False
+        if is_cross_department_task and assignee_changed and "assigned_to" in data:
+            if task.assigned_to_id:
+                task.department_request_status = Task.DepartmentRequestStatus.PENDING
+                notify_destination_leads = True
+            else:
+                task.department_request_status = Task.DepartmentRequestStatus.NOT_REQUESTED
+            task.department_request_decided_by = None
+            task.department_request_decided_at = None
+
         with transaction.atomic():
             if assignee_changed:
                 open_session = task.sessions.filter(end_time__isnull=True).first()
@@ -949,7 +1202,7 @@ def edit_task(request, pk):
 
                 sender = request.user.instance.name if hasattr(request.user, "instance") and request.user.instance else "Management"
                 assignee = task.assigned_to if task.assigned_to else task.assigned_to_admin
-                if assignee:
+                if assignee and not notify_destination_leads:
                     url = task_notification_url(task, assignee)
                     try:
                         send_notification(
@@ -967,6 +1220,9 @@ def edit_task(request, pk):
             task.task_id = original_task_id
             task.sub_task_id = original_sub_task_id
             task.save()
+
+            if notify_destination_leads:
+                notify_department_request_created(task)
 
             try:
                 log_activity(

@@ -31,12 +31,7 @@ DEBUG = os.environ.get('DEBUG', 'False').strip().rstrip('.').lower() in ('true',
 # Wide open — fine while you're bouncing between Render/Railway/Vercel and
 # don't yet have a fixed final domain. Tighten this once you settle on one.
 
-ALLOWED_HOSTS = [
-    'hrms.billionmedia.com',
-    'localhost',
-    '127.0.0.1',
-    'hrmstaskbackendj-jp-production.up.railway.app',
-]
+ALLOWED_HOSTS = ["*"]
 
 
 CSRF_TRUSTED_ORIGINS = [
@@ -134,12 +129,12 @@ WSGI_APPLICATION = 'hrms_backend.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/6.0/ref/settings/#databases
 
-# DATABASES = {
-#     'default': {
-#         'ENGINE': 'django.db.backends.sqlite3',
-#         'NAME': BASE_DIR / 'db.sqlite3',
-#     }
-# }
+DATABASES = {
+    'default': {
+        'ENGINE': 'django.db.backends.sqlite3',
+        'NAME': BASE_DIR / 'db.sqlite3',
+    }
+}
 
 # DATABASES = {
 #     'default': {
@@ -161,23 +156,23 @@ WSGI_APPLICATION = 'hrms_backend.wsgi.application'
 
 
 
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.mysql',
-        'NAME': os.environ.get('MYSQLDATABASE'),
-        'USER': os.environ.get('MYSQLUSER'),
-        'PASSWORD': os.environ.get('MYSQLPASSWORD'),
-        'HOST': os.environ.get('MYSQLHOST'),
-        'PORT': os.environ.get('MYSQLPORT'),
-        'OPTIONS': {
-            'ssl': (
-                {'ca': str(BASE_DIR / 'ca.pem')}
-                if (BASE_DIR / 'ca.pem').exists()
-                else {}   # still enables SSL, just skips CA verification
-            ),
-        },
-    }
-}
+# DATABASES = {
+#     'default': {
+#         'ENGINE': 'django.db.backends.mysql',
+#         'NAME': os.environ.get('MYSQLDATABASE'),
+#         'USER': os.environ.get('MYSQLUSER'),
+#         'PASSWORD': os.environ.get('MYSQLPASSWORD'),
+#         'HOST': os.environ.get('MYSQLHOST'),
+#         'PORT': os.environ.get('MYSQLPORT'),
+#         'OPTIONS': {
+#             'ssl': (
+#                 {'ca': str(BASE_DIR / 'ca.pem')}
+#                 if (BASE_DIR / 'ca.pem').exists()
+#                 else {}   # still enables SSL, just skips CA verification
+#             ),
+#         },
+#     }
+# }
 
 
 

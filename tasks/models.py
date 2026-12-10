@@ -33,6 +33,12 @@ def get_department_prefix(department_name: str) -> str:
 
 
 class Task(models.Model):
+    class DepartmentRequestStatus(models.TextChoices):
+        NOT_REQUESTED = "not_requested", "Not Requested"
+        PENDING = "pending", "Pending"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
+
     class Priority(models.TextChoices):
         LOW = "low", "Low"
         MEDIUM = "medium", "Medium"
@@ -93,6 +99,21 @@ class Task(models.Model):
     created_by_employee = models.ForeignKey(
         Employee, null=True, blank=True, on_delete=models.SET_NULL, related_name="tasks_authored_as_employee",
     )
+    department_request_status = models.CharField(
+        max_length=20,
+        choices=DepartmentRequestStatus.choices,
+        default=DepartmentRequestStatus.NOT_REQUESTED,
+        db_index=True,
+    )
+    department_request_decided_by = models.ForeignKey(
+        Employee, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="department_requests_decided",
+    )
+    department_request_recipient = models.ForeignKey(
+        Employee, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="department_requests_received",
+    )
+    department_request_decided_at = models.DateTimeField(null=True, blank=True)
     
     priority = models.CharField(max_length=10, choices=Priority.choices, default=Priority.MEDIUM)
     start_date = models.DateField(null=True, blank=True, help_text="Date when task becomes active")  # <-- ADD THIS
@@ -407,45 +428,6 @@ class TaskPauseLog(models.Model):
         
 #--------------------New-------------------------------
 # tasks/models.py — add this model
-class CorrectionRequest(models.Model):
-    class Status(models.TextChoices):
-        PENDING = "pending", "Pending"
-        APPROVED = "approved", "Approved"
-        REJECTED = "rejected", "Rejected"
-
-    session = models.ForeignKey(TimerSession, on_delete=models.CASCADE, related_name="correction_requests")
-    requested_by = models.ForeignKey(Employee, on_delete=models.PROTECT, related_name="correction_requests")
-    reason = models.TextField()
-    original_end_time = models.DateTimeField()   # snapshot for comparison, even if later approved/changed
-    requested_end_time = models.DateTimeField()
-    status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING)
-    admin_notes = models.TextField(blank=True)
-    decided_by = models.ForeignKey(Admin, null=True, blank=True, on_delete=models.SET_NULL)
-    decided_at = models.DateTimeField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        ordering = ["-created_at"]
-        
-class TaskMaster(models.Model):
-    """
-    Reusable task catalog. Admin picks from this in the Create Task form;
-    picking one prefills allotted_time and (via the frontend) the due date.
-    """ 
-    project_name = models.CharField(max_length=255, blank=True)
-    task_name = models.CharField(max_length=255)
-    default_hours = models.DecimalField(max_digits=6, decimal_places=2)
-    is_active = models.BooleanField(default=True)  # lets you retire old entries without deleting history
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        ordering = ["project_name", "task_name"]
-
-    def __str__(self):
-        prefix = f"{self.project_name} — " if self.project_name else ""
-        return f"{prefix}{self.task_name} — {self.default_hours}hr"
-
-
 class TaskProject(models.Model):
     class Mode(models.TextChoices):
         NORMAL = "normal", "Normal"
@@ -599,3 +581,145 @@ class Notification(models.Model):
             else (self.recipient_admin.name if self.recipient_admin else "Unknown")
         )
         return f"[{self.event_type}] to {recipient}: {self.title}"
+
+
+class TaskRequest(models.Model):
+    """
+    Separate table for task-level requests sent from one user (Admin or Employee)
+    to another user (Employee in a Department or Admin), with optional file attachment.
+    """
+    class DecisionStatus(models.TextChoices):
+        PENDING = "pending", "Pending"
+        ACCEPTED = "accepted", "Accepted"
+        REJECTED = "rejected", "Rejected"
+
+    task = models.ForeignKey(Task, on_delete=models.CASCADE, related_name="task_requests")
+
+    created_by_admin = models.ForeignKey(
+        Admin, null=True, blank=True, on_delete=models.SET_NULL, related_name="sent_task_requests_as_admin"
+    )
+    created_by_employee = models.ForeignKey(
+        Employee, null=True, blank=True, on_delete=models.SET_NULL, related_name="sent_task_requests"
+    )
+
+    recipient_department = models.CharField(max_length=100, blank=True, default="")
+    recipient_admin = models.ForeignKey(
+        Admin, null=True, blank=True, on_delete=models.SET_NULL, related_name="received_task_requests_as_admin"
+    )
+    recipient_employee = models.ForeignKey(
+        Employee, null=True, blank=True, on_delete=models.SET_NULL, related_name="received_task_requests"
+    )
+
+    decision_status = models.CharField(
+        max_length=20, choices=DecisionStatus.choices, default=DecisionStatus.PENDING, db_index=True,
+    )
+    rejection_reason = models.TextField(blank=True, default="")
+    decided_by_employee = models.ForeignKey(
+        Employee, null=True, blank=True, on_delete=models.SET_NULL, related_name="task_requests_decided"
+    )
+    decided_by_admin = models.ForeignKey(
+        Admin, null=True, blank=True, on_delete=models.SET_NULL, related_name="task_requests_decided"
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+
+    content = models.TextField()
+    attachment = models.FileField(upload_to="task_request_attachments/%Y/%m/", null=True, blank=True)
+    attachment_name = models.CharField(max_length=255, blank=True, default="")
+    attachment_size = models.PositiveBigIntegerField(null=True, blank=True)
+
+    # Receiver's requirement submission
+    response_content = models.TextField(blank=True, default="")
+    response_attachment = models.FileField(upload_to="task_request_responses/%Y/%m/", null=True, blank=True)
+    response_attachment_name = models.CharField(max_length=255, blank=True, default="")
+    response_attachment_size = models.PositiveBigIntegerField(null=True, blank=True)
+    responded_at = models.DateTimeField(null=True, blank=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+
+    @property
+    def created_by_name(self):
+        if self.created_by_employee_id:
+            return self.created_by_employee.name
+        if self.created_by_admin_id:
+            return self.created_by_admin.name
+        return "Unknown"
+
+    @property
+    def created_by_role(self):
+        if self.created_by_employee_id:
+            return "employee"
+        if self.created_by_admin_id:
+            return "admin"
+        return None
+
+    @property
+    def created_by_department(self):
+        if self.created_by_employee_id:
+            return self.created_by_employee.department or ""
+        if self.created_by_admin_id:
+            return "Admin"
+        return ""
+
+    @property
+    def recipient_name(self):
+        if self.recipient_employee_id:
+            return self.recipient_employee.name
+        if self.recipient_admin_id:
+            return self.recipient_admin.name
+        return "Unknown"
+
+    @property
+    def recipient_role(self):
+        if self.recipient_employee_id:
+            return "employee"
+        if self.recipient_admin_id:
+            return "admin"
+        return None
+
+    def __str__(self):
+        return f"Request on {self.task.task_id}: {self.created_by_name} -> {self.recipient_name}"
+
+
+class TaskRequestRound(models.Model):
+    """A preserved rework cycle and the recipient's response to it."""
+    task_request = models.ForeignKey(TaskRequest, on_delete=models.CASCADE, related_name="rounds")
+    round_number = models.PositiveIntegerField()
+    rework_content = models.TextField()
+    response_content = models.TextField(blank=True, default="")
+    responded_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["round_number", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["task_request", "round_number"], name="unique_task_request_round")
+        ]
+
+
+class TaskRequestAttachment(models.Model):
+    class Kind(models.TextChoices):
+        REQUEST = "request", "Request Attachment"
+        REWORK = "rework", "Rework Attachment"
+        RESPONSE = "response", "Requirement Response Attachment"
+
+    task_request = models.ForeignKey(
+        TaskRequest, on_delete=models.CASCADE, related_name="files"
+    )
+    round = models.ForeignKey(
+        TaskRequestRound, null=True, blank=True, on_delete=models.CASCADE, related_name="files"
+    )
+    kind = models.CharField(max_length=20, choices=Kind.choices, default=Kind.REQUEST, db_index=True)
+    file = models.FileField(upload_to="task_request_files/%Y/%m/")
+    name = models.CharField(max_length=255, blank=True, default="")
+    size = models.PositiveBigIntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+
+    def __str__(self):
+        return f"[{self.kind}] {self.name or self.file.name}"

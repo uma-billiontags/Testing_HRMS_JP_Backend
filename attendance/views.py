@@ -154,6 +154,10 @@ def check_in(request):
 
     record.save()
 
+    if emp and (emp.role or "").strip().lower() in {"tl", "team lead"}:
+        from tasks.notification_utils import route_pending_department_requests
+        route_pending_department_requests(emp.department)
+
     # If remark was provided, also create comment
     if remarks:
         author_name = emp.name if emp else adm.name
@@ -226,6 +230,35 @@ def check_out(request):
             record.remarks = remarks
 
     record.save()
+
+    if emp:
+        from tasks.models import Task, TimerSession
+        from tasks.activity import ActivityLog, log_activity
+
+        open_sessions = TimerSession.objects.filter(
+            employee=emp,
+            end_time__isnull=True,
+        ).select_related("task")
+        for session in open_sessions:
+            task = session.task
+            from_status = task.task_status
+            session.close()
+            if task.task_status == Task.Status.IN_PROGRESS:
+                task.task_status = Task.Status.PAUSED
+                task.save(update_fields=["task_status"])
+                task.recalc_total_time()
+                log_activity(
+                    task,
+                    request.user,
+                    ActivityLog.Action.PAUSED,
+                    from_status=from_status,
+                    to_status=Task.Status.PAUSED,
+                    details={"reason": "Automatically paused at check-out"},
+                )
+
+    if emp and (emp.role or "").strip().lower() in {"tl", "team lead"}:
+        from tasks.notification_utils import route_pending_department_requests
+        route_pending_department_requests(emp.department)
 
     if remarks:
         author_name = emp.name if emp else adm.name

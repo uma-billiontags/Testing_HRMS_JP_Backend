@@ -44,6 +44,10 @@ class Employee(models.Model):
     employee_id = models.CharField(max_length=50, unique=True, blank=True, null=True)  # NEW — manually entered by admin
     department = models.CharField(max_length=100, blank=True)
     role = models.CharField(max_length=100, blank=True)   # e.g. "Team Lead", "Developer"
+    team_lead_slot = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        help_text="Department request routing order for Team Leads (1-3).",
+    )
     belong_to_admin = models.ForeignKey(
         Admin,
         null=True,
@@ -62,6 +66,19 @@ class Employee(models.Model):
     )
     is_active = models.BooleanField(default=True)   # NEW — lets admin disable a login without deleting history
     created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["department", "team_lead_slot"],
+                condition=models.Q(team_lead_slot__isnull=False),
+                name="unique_department_team_lead_slot",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(team_lead_slot__isnull=True) | models.Q(team_lead_slot__gte=1, team_lead_slot__lte=3),
+                name="team_lead_slot_between_1_and_3",
+            ),
+        ]
 
     def set_password(self, raw_password):
         self.password = raw_password

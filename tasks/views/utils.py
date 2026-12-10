@@ -65,6 +65,22 @@ def timezone_now():
     from django.utils import timezone
     return timezone.now()
 
+
+def _employee_is_checked_in(request):
+    """Whether the authenticated employee has an active punch for today."""
+    from attendance.models import Attendance
+    from django.utils import timezone
+
+    employee = _current_employee(request)
+    if employee is None:
+        return False
+    return Attendance.objects.filter(
+        employee=employee,
+        date=timezone.localdate(),
+        in_time__isnull=False,
+        out_time__isnull=True,
+    ).exists()
+
 # tasks/views/utils.py — add this
 
 def task_list_queryset():
@@ -82,6 +98,7 @@ def task_list_queryset():
         .select_related(
             "assigned_to", "assigned_to__belong_to_tl", "assigned_to_admin",
             "assigned_by_admin", "assigned_by_employee", "reviewed_by_admin", "reviewed_by_employee",
+            "department_request_decided_by",
         )
         .prefetch_related("attachments")
         .annotate(

@@ -5,7 +5,8 @@ from django.db.models import Max, Q
 from django.utils import timezone
 from tasks.models import Task, RecurringTaskDefinition
 from ..serializers import TaskListSerializer, RecurringTaskDefinitionSerializer, RecurringTaskDefinitionCreateSerializer
-from .utils import _is_admin, _current_employee, _is_tl, _can_manage_tasks, task_list_queryset
+from .utils import _is_admin, _current_employee, _is_tl, _can_manage_tasks, task_list_queryset, _employee_is_checked_in
+from tasks.notification_utils import notify_department_request_created
 
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
@@ -47,7 +48,7 @@ def generate_recurring_tasks(as_of_date=None):
         while cursor <= walk_until:
             cursor_str = cursor.isoformat()
             if cursor.weekday() in d.weekdays and cursor_str not in excluded:
-                Task.objects.get_or_create(
+                occurrence, was_created = Task.objects.get_or_create(
                     recurring_source=d,
                     generated_for_date=cursor,
                     defaults=dict(
@@ -64,9 +65,18 @@ def generate_recurring_tasks(as_of_date=None):
                         assigned_by_employee=d.assigned_by_employee,
                         created_by_admin=d.created_by_admin,
                         created_by_employee=d.created_by_employee,
+                        department_request_status=(
+                            Task.DepartmentRequestStatus.PENDING
+                            if d.created_by_employee_id
+                            and d.assigned_to_id
+                            and (d.created_by_employee.department or "").strip().casefold() != (d.department or "").strip().casefold()
+                            else Task.DepartmentRequestStatus.NOT_REQUESTED
+                        ),
                         task_status=Task.Status.NOT_STARTED,
                     ),
                 )
+                if was_created:
+                    notify_department_request_created(occurrence)
             cursor += timedelta(days=1)
 
 @api_view(["POST"])
@@ -190,14 +200,32 @@ def create_recurring_task(request):
     employee = None if _is_admin(request) else _current_employee(request)
     if not _is_admin(request) and employee is None:
         return Response({"detail": "Only admins and employees can create recurring tasks."}, status=status.HTTP_403_FORBIDDEN)
+    if employee is not None and not _employee_is_checked_in(request):
+        return Response({"detail": "Check in before creating a recurring task."}, status=status.HTTP_403_FORBIDDEN)
 
     serializer = RecurringTaskDefinitionCreateSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
 
+    workspace_scope = str(request.data.get("workspace_scope") or "mine").strip().lower()
+    if workspace_scope in {"department", "department_mine"} and not _is_tl(request):
+        return Response({"detail": "Only team leads can create recurring tasks on another department board."}, status=status.HTTP_403_FORBIDDEN)
+
     if _is_tl(request):
         assignee = serializer.validated_data.get("assigned_to")
-        if assignee is not None and (not assignee.is_active or assignee.belong_to_tl_id != employee.id):
-            return Response({"detail": "You can assign tasks only to your active direct reports."}, status=status.HTTP_403_FORBIDDEN)
+        department = str(serializer.validated_data.get("department") or "").strip()
+        if workspace_scope in {"department", "department_mine"}:
+            if not department:
+                return Response({"detail": "Choose a destination department."}, status=status.HTTP_400_BAD_REQUEST)
+            if assignee is not None and (not assignee.is_active or assignee.department.casefold() != department.casefold()):
+                return Response({"detail": "Choose an active employee from the destination department."}, status=status.HTTP_403_FORBIDDEN)
+        elif assignee is not None and (
+            not assignee.is_active
+            or (assignee.id != employee.id and assignee.belong_to_tl_id != employee.id)
+        ):
+            return Response(
+                {"detail": "You can assign recurring tasks to yourself or your active direct reports."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
     from accounts.models import Admin, Employee
 
@@ -312,6 +340,13 @@ def get_my_tasks(request):
     elif mode == "recurring":
         tasks = tasks.filter(recurring_source__isnull=False)
 
+    external_task_q = Q(
+        department_request_status__in=[
+            Task.DepartmentRequestStatus.PENDING,
+            Task.DepartmentRequestStatus.APPROVED,
+        ],
+        created_by_employee__isnull=False,
+    ) & ~Q(created_by_employee__department__iexact=F("department"))
     if bucket == "active":
         tasks = tasks.filter(~Q(task_status__in=[
             Task.Status.SUBMITTED,
@@ -323,6 +358,12 @@ def get_my_tasks(request):
         tasks = tasks.filter(Q(task_status__in=[Task.Status.SUBMITTED, Task.Status.RESUBMITTED]) | notification_task_q)
     elif bucket == "completed":
         tasks = tasks.filter(Q(task_status=Task.Status.COMPLETED) | notification_task_q)
+    elif bucket == "external":
+        tasks = tasks.filter(external_task_q)
+
+    if bucket != "external":
+        tasks = tasks.exclude(department_request_status=Task.DepartmentRequestStatus.PENDING)
+        tasks = tasks.exclude(external_task_q)
 
     return Response(TaskListSerializer(tasks, many=True).data)
 

@@ -14,10 +14,10 @@ class TaskAdmin(admin.ModelAdmin):
     search_fields = ("task_id", "task_name", "assigned_to__name")
     readonly_fields = ("task_id", "assigned_date", "total_time_taken", "last_activity")
     
-from .models import Task, TaskMaster
+from .models import Task, TaskRequest
 
-@admin.register(TaskMaster)
-class TaskMasterAdmin(admin.ModelAdmin):
-    list_display = ("project_name", "task_name", "default_hours", "is_active", "created_at")
-    list_filter = ("is_active", "project_name")
-    search_fields = ("project_name", "task_name")
+@admin.register(TaskRequest)
+class TaskRequestAdmin(admin.ModelAdmin):
+    list_display = ("id", "task", "created_by_name", "recipient_department", "recipient_name", "created_at")
+    list_filter = ("recipient_department", "created_at")
+    search_fields = ("task__task_id", "task__task_name", "content")

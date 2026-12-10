@@ -1,0 +1,1 @@
+Demo attachment used to verify task attachment storage.

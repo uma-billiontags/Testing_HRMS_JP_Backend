@@ -351,9 +351,17 @@ def edit_employee_credential(request, pk):
     if not _is_admin(request):
         return Response({"detail": "Admin only."}, status=status.HTTP_403_FORBIDDEN)
     employee = get_object_or_404(Employee, pk=pk)
+    previous_department = employee.department
+    was_team_lead = (employee.role or "").strip().lower() in {"tl", "team lead"}
     serializer = EmployeeWriteSerializer(employee, data=request.data, partial=True)
     serializer.is_valid(raise_exception=True)
     employee = serializer.save()
+    is_team_lead = (employee.role or "").strip().lower() in {"tl", "team lead"}
+    if was_team_lead or is_team_lead:
+        from tasks.notification_utils import route_pending_department_requests
+        for department in {previous_department, employee.department}:
+            if department:
+                route_pending_department_requests(department)
     return Response(EmployeeCredentialSerializer(employee).data)
 
 
