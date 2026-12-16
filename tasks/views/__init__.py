@@ -22,6 +22,7 @@ from .review_views import (
     get_review_tasks, get_tl_review_tasks, start_review,
     approve_task, request_rework, get_rework_tasks
 )
+from .interteam_views import create_interteam_workflow, get_interteam_tasks
 from .lifecycle_views import (
     hold_task, release_hold, cancel_task,
 )

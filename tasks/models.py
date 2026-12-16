@@ -175,6 +175,15 @@ class Task(models.Model):
         null=True, blank=True,
         help_text="Which calendar day this occurrence belongs to. Only set for recurring-generated tasks.",
     )
+
+    # Sequential inter-team workflow linkage. Each step remains a normal Task
+    # row so it continues to use the existing timer, proof, attachment and review flows.
+    inter_team_workflow = models.ForeignKey(
+        "InterTeamWorkflow", null=True, blank=True, on_delete=models.CASCADE,
+        related_name="steps",
+    )
+    inter_team_sequence = models.PositiveSmallIntegerField(null=True, blank=True)
+    inter_team_is_active = models.BooleanField(default=False, db_index=True)
     
     reviewed_by_admin = models.ForeignKey(
         Admin, null=True, blank=True, on_delete=models.SET_NULL,
@@ -294,6 +303,48 @@ class Task(models.Model):
         if self.allotted_time is not None:
             self.remaining_or_over_time = self.allotted_time - hours
         self.save(update_fields=["total_time_taken", "remaining_or_over_time"])
+
+    def sync_assignment_status(self):
+        """Derive the shared task status from all individual assignee states."""
+        if self.recurring_source_id is not None:
+            return self.task_status
+        assignments = list(self.assignments.all())
+        if not assignments:
+            return self.task_status
+
+        statuses = [assignment.status for assignment in assignments]
+        ready_statuses = {TaskAssignment.Status.SUBMITTED, TaskAssignment.Status.RESUBMITTED, TaskAssignment.Status.COMPLETED}
+        if all(value == TaskAssignment.Status.COMPLETED for value in statuses):
+            next_status = Task.Status.COMPLETED
+        elif TaskAssignment.Status.REWORK_NEEDED in statuses:
+            next_status = Task.Status.REWORK_NEEDED
+        elif all(value in ready_statuses for value in statuses):
+            next_status = Task.Status.RESUBMITTED if TaskAssignment.Status.RESUBMITTED in statuses else Task.Status.SUBMITTED
+        elif TaskAssignment.Status.IN_PROGRESS in statuses:
+            next_status = Task.Status.IN_PROGRESS
+        elif TaskAssignment.Status.PAUSED in statuses:
+            next_status = Task.Status.PAUSED
+        else:
+            next_status = Task.Status.NOT_STARTED
+
+        latest_submission = max(
+            (assignment.submitted_date for assignment in assignments if assignment.submitted_date),
+            default=None,
+        )
+        max_rework_count = max((assignment.rework_count for assignment in assignments), default=0)
+        update_fields = []
+        if self.task_status != next_status:
+            self.task_status = next_status
+            update_fields.append("task_status")
+        if self.submitted_date != latest_submission:
+            self.submitted_date = latest_submission
+            update_fields.append("submitted_date")
+        if self.rework_count != max_rework_count:
+            self.rework_count = max_rework_count
+            update_fields.append("rework_count")
+        if update_fields:
+            self.save(update_fields=update_fields)
+        return next_status
     
     @property
     def assigned_by_name(self):
@@ -317,6 +368,10 @@ class Task(models.Model):
             return self.assigned_to.name
         if self.assigned_to_admin_id:
             return self.assigned_to_admin.name
+        if self.pk and self.recurring_source_id is None:
+            names = [assignment.assignee_name for assignment in self.assignments.all() if assignment.assignee_name]
+            if names:
+                return ", ".join(names)
         return None
     
     @property
@@ -326,12 +381,96 @@ class Task(models.Model):
             return "employee"
         if self.assigned_to_admin_id:
             return "admin"
+        if self.pk and self.recurring_source_id is None and self.assignments.exists():
+            return "multiple"
         return None
-    
-    def forwards(apps, schema_editor):
-        Task = apps.get_model("tasks", "Task")
-        Task.objects.filter(assigned_by__isnull=False).update(assigned_by_admin=models.F("assigned_by"))
-        
+
+
+class TaskAssignment(models.Model):
+    """Per-person schedule and workflow data for a shared normal task."""
+
+    class Status(models.TextChoices):
+        NOT_STARTED = "not_started", "Assigned / Not Started"
+        IN_PROGRESS = "in_progress", "In Progress"
+        PAUSED = "paused", "Paused"
+        SUBMITTED = "submitted", "Submitted"
+        REWORK_NEEDED = "rework_needed", "Rework Needed"
+        RESUBMITTED = "resubmitted", "Resubmitted"
+        COMPLETED = "completed", "Completed"
+
+    task = models.ForeignKey(Task, on_delete=models.CASCADE, related_name="assignments")
+    employee = models.ForeignKey(Employee, on_delete=models.PROTECT, null=True, blank=True, related_name="task_assignments")
+    admin = models.ForeignKey(Admin, on_delete=models.PROTECT, null=True, blank=True, related_name="task_assignments")
+    allotted_time = models.DecimalField(max_digits=8, decimal_places=2, help_text="This assignee's allotted time in hours")
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.NOT_STARTED, db_index=True)
+    total_time_taken = models.DecimalField(max_digits=6, decimal_places=2, default=0)
+    task_sheet_link = models.TextField(blank=True)
+    employee_remarks = models.TextField(blank=True)
+    submitted_date = models.DateTimeField(null=True, blank=True)
+    quality_of_task = models.CharField(max_length=25, blank=True)
+    rating = models.PositiveSmallIntegerField(null=True, blank=True)
+    reviewer_remarks = models.TextField(blank=True)
+    reviewed_date = models.DateTimeField(null=True, blank=True)
+    reviewed_by_admin = models.ForeignKey(Admin, null=True, blank=True, on_delete=models.SET_NULL, related_name="task_assignments_reviewed")
+    reviewed_by_employee = models.ForeignKey(Employee, null=True, blank=True, on_delete=models.SET_NULL, related_name="task_assignments_reviewed_as_tl")
+    rework_count = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["id"]
+        constraints = [
+            models.CheckConstraint(condition=(models.Q(employee__isnull=False, admin__isnull=True) | models.Q(employee__isnull=True, admin__isnull=False)), name="task_assignment_exactly_one_assignee"),
+            models.UniqueConstraint(fields=["task", "employee"], condition=models.Q(employee__isnull=False), name="unique_employee_task_assignment"),
+            models.UniqueConstraint(fields=["task", "admin"], condition=models.Q(admin__isnull=False), name="unique_admin_task_assignment"),
+        ]
+
+    @property
+    def assignee_name(self):
+        return self.employee.name if self.employee_id else self.admin.name if self.admin_id else ""
+
+    @property
+    def assignee_role(self):
+        return "employee" if self.employee_id else "admin" if self.admin_id else None
+
+    def __str__(self):
+        return f"{self.task.task_id} ? {self.assignee_name}"
+
+    def recalc_total_time(self):
+        from decimal import Decimal, ROUND_HALF_UP
+        sessions = self.task.sessions.filter(end_time__isnull=False)
+        sessions = sessions.filter(employee_id=self.employee_id) if self.employee_id else sessions.filter(admin_id=self.admin_id)
+        total_seconds = sessions.aggregate(total=models.Sum("duration_seconds")).get("total") or 0
+        self.total_time_taken = (Decimal(total_seconds) / Decimal(3600)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        self.save(update_fields=["total_time_taken"])
+
+
+class InterTeamWorkflow(models.Model):
+    class Status(models.TextChoices):
+        IN_PROGRESS = "in_progress", "In Progress"
+        WAITING_APPROVAL = "waiting_approval", "Waiting for Department Approval"
+        REWORK_NEEDED = "rework_needed", "Rework Needed"
+        SUBMITTED = "submitted", "Submitted for Review"
+        COMPLETED = "completed", "Completed"
+        REJECTED = "rejected", "Rejected"
+
+    project_name = models.CharField(max_length=255)
+    department = models.CharField(max_length=100, blank=True)
+    created_by_admin = models.ForeignKey(Admin, null=True, blank=True, on_delete=models.SET_NULL, related_name="inter_team_workflows_created")
+    created_by_employee = models.ForeignKey(Employee, null=True, blank=True, on_delete=models.SET_NULL, related_name="inter_team_workflows_created")
+    total_steps = models.PositiveSmallIntegerField()
+    current_step = models.PositiveSmallIntegerField(default=1)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.IN_PROGRESS, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    @property
+    def workflow_id(self):
+        return f"ITASK-{self.pk}" if self.pk else None
+
+    def __str__(self):
+        return f"{self.workflow_id} ? {self.project_name}"
+
+
 class NormalTaskManager(models.Manager):
     def get_queryset(self):
         return super().get_queryset().filter(recurring_source__isnull=True)

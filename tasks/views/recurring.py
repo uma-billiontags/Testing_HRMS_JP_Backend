@@ -3,8 +3,8 @@ import datetime
 from datetime import timedelta
 from django.db.models import Max, Q
 from django.utils import timezone
-from tasks.models import Task, RecurringTaskDefinition
-from ..serializers import TaskListSerializer, RecurringTaskDefinitionSerializer, RecurringTaskDefinitionCreateSerializer
+from tasks.models import Task, TaskAssignment, RecurringTaskDefinition
+from ..serializers import TaskListSerializer, serialize_assignment_task, RecurringTaskDefinitionSerializer, RecurringTaskDefinitionCreateSerializer
 from .utils import _is_admin, _current_employee, _is_tl, _can_manage_tasks, task_list_queryset, _employee_is_checked_in
 from tasks.notification_utils import notify_department_request_created
 
@@ -122,7 +122,7 @@ def toggle_recurring_date(request, pk):
         "status": "success",
         "action": action_taken,
         "date": target_date,
-        "definition": RecurringTaskDefinitionSerializer(definition).data,
+        "definition": RecurringTaskDefinitionSerializer(definition, context={"request": request}).data,
     })
     
 # ── Recurring task definition views ────────────────────────────────────────
@@ -132,22 +132,58 @@ def toggle_recurring_date(request, pk):
 @permission_classes([IsAuthenticated])
 def get_recurring_tasks(request):
     """GET /api/tasks/recurring/ — admin-only, sitewide management list."""
-    if not _is_admin(request):
-        return Response({"detail": "Admin only."}, status=status.HTTP_403_FORBIDDEN)
+    department = request.query_params.get("department", "").strip()
+    project_name = request.query_params.get("project_name", "").strip()
+    scope = request.query_params.get("scope", "mine").strip().lower()
     defs = RecurringTaskDefinition.objects.all()
-    return Response(RecurringTaskDefinitionSerializer(defs, many=True).data)
+    if not _is_admin(request):
+        employee = _current_employee(request)
+        if not employee:
+            return Response([], status=status.HTTP_200_OK)
+        if scope == "team":
+            if not _is_tl(request):
+                return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
+            defs = defs.filter(
+                Q(assigned_to=employee)
+                | Q(assigned_to__belong_to_tl=employee, assigned_to__is_active=True)
+                | Q(created_by_employee=employee)
+            )
+        elif scope in {"department", "department_mine"}:
+            if not _is_tl(request) or not department:
+                return Response({"detail": "Team Lead access and a department are required."}, status=status.HTTP_403_FORBIDDEN)
+            defs = defs.filter(department__iexact=department)
+        else:
+            defs = defs.filter(Q(assigned_to=employee) | Q(created_by_employee=employee))
+    if department and (_is_admin(request) or scope != "mine"):
+        defs = defs.filter(department__iexact=department)
+    if project_name:
+        defs = defs.filter(project_name=project_name)
+    return Response(RecurringTaskDefinitionSerializer(defs, many=True, context={"request": request}).data)
 
 
 @api_view(["GET", "PATCH"])
 @permission_classes([IsAuthenticated])
 def recurring_task_detail(request, pk):
     """Read or update a recurring schedule and reconcile pending occurrences."""
-    if not _is_admin(request):
-        return Response({"detail": "Admin only."}, status=status.HTTP_403_FORBIDDEN)
-
     definition = get_object_or_404(RecurringTaskDefinition, pk=pk)
     if request.method == "GET":
-        return Response(RecurringTaskDefinitionSerializer(definition).data)
+        if not _is_admin(request):
+            employee = _current_employee(request)
+            if not employee or (
+                definition.assigned_to_id != employee.id
+                and definition.created_by_employee_id != employee.id
+                and definition.assigned_by_employee_id != employee.id
+                and not (
+                    _is_tl(employee)
+                    and (definition.department or "").strip().lower()
+                    == (employee.department or "").strip().lower()
+                )
+            ):
+                return Response({"detail": "Not authorized."}, status=status.HTTP_403_FORBIDDEN)
+        return Response(RecurringTaskDefinitionSerializer(definition, context={"request": request}).data)
+
+    if not _owns_recurring_for_management(request, definition):
+        return Response({"detail": "Only the schedule creator can edit it."}, status=status.HTTP_403_FORBIDDEN)
 
     serializer = RecurringTaskDefinitionCreateSerializer(definition, data=request.data, partial=True)
     serializer.is_valid(raise_exception=True)
@@ -184,7 +220,7 @@ def recurring_task_detail(request, pk):
         ])
 
     generate_recurring_tasks()
-    return Response(RecurringTaskDefinitionSerializer(definition).data)
+    return Response(RecurringTaskDefinitionSerializer(definition, context={"request": request}).data)
 
 
 @api_view(["GET"])
@@ -275,11 +311,16 @@ def create_recurring_task(request):
                 sender_name=sender,
             )
 
-    return Response(RecurringTaskDefinitionSerializer(definition).data, status=status.HTTP_201_CREATED)
+    return Response(RecurringTaskDefinitionSerializer(definition, context={"request": request}).data, status=status.HTTP_201_CREATED)
 
 def _owns_recurring_for_management(request, definition):
-    """Admin-only."""
-    return _is_admin(request)
+    """Only the creator may change a recurring schedule."""
+    actor = getattr(request.user, "instance", None)
+    if actor is None:
+        return False
+    if _is_admin(request):
+        return definition.created_by_admin_id == actor.id
+    return definition.created_by_employee_id == actor.id
 
 
 @api_view(["POST"])
@@ -287,15 +328,15 @@ def _owns_recurring_for_management(request, definition):
 def stop_recurring_task(request, pk):
     """
     POST /api/tasks/recurring/<id>/stop/
-    Admin can stop any rule.
+    Only the rule creator can stop it.
     """
     definition = get_object_or_404(RecurringTaskDefinition, pk=pk)
-    if not _is_admin(request):
-        return Response({"detail": "Only admins can stop recurring tasks."}, status=status.HTTP_403_FORBIDDEN)
+    if not _owns_recurring_for_management(request, definition):
+        return Response({"detail": "Only the schedule creator can stop it."}, status=status.HTTP_403_FORBIDDEN)
 
     definition.is_active = False
     definition.save(update_fields=["is_active"])
-    return Response(RecurringTaskDefinitionSerializer(definition).data)
+    return Response(RecurringTaskDefinitionSerializer(definition, context={"request": request}).data)
 
 
 # ── Lazy-fallback hooks for the listing views ───────────────────────────────
@@ -336,9 +377,11 @@ def get_my_tasks(request):
         F("due_date").asc(nulls_last=True), F("due_time").asc(nulls_last=True), "id"
     )
     if mode == "normal":
-        tasks = tasks.filter(recurring_source__isnull=True)
+        tasks = tasks.filter(recurring_source__isnull=True, inter_team_workflow__isnull=True)
     elif mode == "recurring":
-        tasks = tasks.filter(recurring_source__isnull=False)
+        tasks = tasks.filter(recurring_source__isnull=False, inter_team_workflow__isnull=True)
+    elif mode != "interteam":
+        tasks = tasks.filter(inter_team_workflow__isnull=True)
 
     external_task_q = Q(
         department_request_status__in=[
@@ -361,11 +404,47 @@ def get_my_tasks(request):
     elif bucket == "external":
         tasks = tasks.filter(external_task_q)
 
+    if mode == "interteam":
+        tasks = tasks.filter(inter_team_is_active=True)
+
     if bucket != "external":
         tasks = tasks.exclude(department_request_status=Task.DepartmentRequestStatus.PENDING)
         tasks = tasks.exclude(external_task_q)
 
-    return Response(TaskListSerializer(tasks, many=True).data)
+    result = TaskListSerializer(tasks, many=True).data
+
+    # Shared normal tasks keep one Task row; expose one employee-specific row
+    # for each matching TaskAssignment so each assignee sees their own hours
+    # and workflow status in their personal workspace.
+    if mode != "recurring":
+        assignments = TaskAssignment.objects.filter(
+            employee=employee,
+            task__recurring_source__isnull=True,
+        ).select_related("task").order_by(
+            "task__due_date", "task__due_time", "task_id"
+        )
+        if bucket == "active":
+            assignments = assignments.filter(status__in=[
+                TaskAssignment.Status.NOT_STARTED,
+                TaskAssignment.Status.IN_PROGRESS,
+                TaskAssignment.Status.PAUSED,
+                TaskAssignment.Status.REWORK_NEEDED,
+            ])
+        elif bucket == "submitted":
+            assignments = assignments.filter(status__in=[TaskAssignment.Status.SUBMITTED, TaskAssignment.Status.RESUBMITTED])
+        elif bucket == "completed":
+            assignments = assignments.filter(status=TaskAssignment.Status.COMPLETED)
+        elif bucket == "external":
+            assignments = assignments.none()
+
+        if bucket != "external":
+            assignments = assignments.exclude(task__department_request_status=Task.DepartmentRequestStatus.PENDING)
+
+        for assignment in assignments:
+            result.append(serialize_assignment_task(assignment))
+
+    result.sort(key=lambda row: (row.get("due_date") or "9999-12-31", row.get("due_time") or "23:59:59", row.get("id") or 0))
+    return Response(result)
 
 
 @api_view(["GET"])

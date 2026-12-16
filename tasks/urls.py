@@ -31,6 +31,8 @@ urlpatterns = [
     path("project_tasks/", views.get_project_tasks, name="project-tasks"),
     path("<int:pk>/department-request-decision/", views.decide_department_request, name="department-request-decision"),
     path("quick_create/", views.quick_create_task, name="task-quick-create"),
+    path("interteam/create/", views.create_interteam_workflow, name="interteam-create"),
+    path("interteam/", views.get_interteam_tasks, name="interteam-list"),
     path("get_all_employees/", views.get_all_employees, name="task-employees"),
     path("get_priority_choices/", views.get_priority_choices, name="task-priorities"),
 

@@ -93,7 +93,7 @@ def department_task_notification_url(task, *, view, department, mode=None, reque
     params = {
         "department_view": view,
         "department_name": department,
-        "mode": mode or ("recurring" if task.recurring_source_id else "normal"),
+        "mode": mode or ("interteam" if getattr(task, "inter_team_workflow_id", None) else "recurring" if task.recurring_source_id else "normal"),
         "tab": tab,
         "task": task.pk,
     }
@@ -122,8 +122,13 @@ def notify_department_request_created(task):
 def task_notification_url(task, recipient, tab="list", team_context=False):
     """Return a route that opens this task in the recipient's workspace."""
     if isinstance(recipient, Admin):
-        return f"/admin/task_workspace?tab={tab}&task={task.pk}"
+        mode = "interteam" if getattr(task, "inter_team_workflow_id", None) else None
+        if mode and tab == "submitted":
+            tab = "review"
+        return f"/admin/task_workspace?tab={tab}&task={task.pk}" + (f"&mode={mode}" if mode else "")
     if isinstance(recipient, Employee):
+        if getattr(task, "inter_team_workflow_id", None):
+            return f"/employee/interteam_tasks?tab={tab}&task={task.pk}"
         is_tl = (recipient.role or "").strip().lower() in {"tl", "team lead"}
         is_reporter = task.assigned_by_employee_id == recipient.id or task.created_by_employee_id == recipient.id
         is_team_task = bool(

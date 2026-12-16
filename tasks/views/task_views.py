@@ -8,11 +8,11 @@ from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from accounts.models import Employee, Admin
-from ..models import Task, TaskAttachment, Notification, TaskProject
+from ..models import Task, TaskAssignment, TaskAttachment, Notification, TaskProject
 from ..serializers import (
     TaskListSerializer, TaskCreateSerializer, TaskAssignSerializer,
     TaskCreateAssignSerializer,
-    TaskAttachmentSerializer
+    TaskAttachmentSerializer, serialize_assignment_task
 )
 from ..activity import ActivityLog, log_activity
 from ..notification_utils import (
@@ -24,7 +24,7 @@ from django.utils import timezone
 import math
 from .utils import (
     _is_admin, _current_employee, _is_tl, _can_manage_tasks,
-    _owns_task_for_management, task_list_queryset, _current_task_actor,
+    _owns_task_for_management, task_list_queryset, _current_task_actor, _is_task_assignee,
     _employee_is_checked_in,
 )
 
@@ -60,6 +60,8 @@ def create_task(request):
 @permission_classes([IsAuthenticated])
 def assign_task(request, pk):
     task = get_object_or_404(Task, pk=pk)
+    if task.task_status == Task.Status.COMPLETED:
+        return Response({"detail": "Completed tasks are locked and cannot be edited."}, status=status.HTTP_409_CONFLICT)
     if not _is_admin(request):
         return Response({"detail": "Only admins can assign tasks."}, status=status.HTTP_403_FORBIDDEN)
 
@@ -482,15 +484,26 @@ def get_project_tasks(request):
     notification_task_id = request.query_params.get("task_id", "")
     notification_task_q = Q(pk=int(notification_task_id)) if notification_task_id.isdigit() else Q(pk__isnull=True)
 
+    if mode == "interteam":
+        from .interteam_views import get_interteam_tasks_response
+        return get_interteam_tasks_response(request)
+
     if mode == "recurring":
         from .recurring import generate_recurring_tasks
         generate_recurring_tasks()
 
     qs = task_list_queryset()
     if _is_admin(request) and scope in {"department", "department_mine", "department_requests"}:
-        if scope in {"department_requests", "department_mine"}:
+        if scope == "department_requests":
+            qs = qs.filter(
+                department_request_status=Task.DepartmentRequestStatus.PENDING,
+                assigned_to__isnull=False,
+                created_by_employee__isnull=False,
+            ).exclude(created_by_employee__department__iexact=F("department"))
+        elif scope == "department_mine":
             return Response({"detail": "This task scope is only available to team leads."}, status=status.HTTP_403_FORBIDDEN)
-        qs = qs.filter(department__iexact=department)
+        else:
+            qs = qs.filter(department__iexact=department)
     elif not _is_admin(request):
         employee = _current_employee(request)
         if employee is None:
@@ -603,9 +616,11 @@ def get_project_tasks(request):
             qs = qs.filter(project_name=project_name)
 
     if mode == "normal":
-        qs = qs.filter(recurring_source__isnull=True)
+        qs = qs.filter(recurring_source__isnull=True, inter_team_workflow__isnull=True)
     elif mode == "recurring":
-        qs = qs.filter(recurring_source__isnull=False)
+        qs = qs.filter(recurring_source__isnull=False, inter_team_workflow__isnull=True)
+    else:
+        qs = qs.filter(inter_team_workflow__isnull=True)
 
     external_task_q = Q(
         department_request_status=Task.DepartmentRequestStatus.APPROVED,
@@ -635,7 +650,7 @@ def get_project_tasks(request):
         qs = qs.filter(Q(task_status__in=[
             Task.Status.SUBMITTED,
             Task.Status.RESUBMITTED,
-        ]) | notification_task_q)
+        ]) | Q(assignments__isnull=False) | notification_task_q).distinct()
     elif bucket == "completed":
         qs = qs.filter(Q(task_status=Task.Status.COMPLETED) | notification_task_q)
     elif bucket == "backlog":
@@ -650,20 +665,39 @@ def get_project_tasks(request):
     elif bucket != "external" and scope not in {"department_requests", "department_mine"}:
         qs = qs.exclude(external_task_q)
 
+    if bucket in {"review", "completed"}:
+        rows = []
+        for task in qs.prefetch_related("assignments"):
+            assignments = list(task.assignments.all())
+            if assignments:
+                if bucket == "completed":
+                    rows.extend(serialize_assignment_task(item) for item in assignments if item.status == TaskAssignment.Status.COMPLETED)
+                else:
+                    ready = {TaskAssignment.Status.SUBMITTED, TaskAssignment.Status.RESUBMITTED, TaskAssignment.Status.COMPLETED}
+                    if all(item.status in ready for item in assignments):
+                        rows.extend(serialize_assignment_task(item) for item in assignments if item.status in {TaskAssignment.Status.SUBMITTED, TaskAssignment.Status.RESUBMITTED})
+            elif task.task_status in (Task.Status.SUBMITTED, Task.Status.RESUBMITTED):
+                if bucket == "review":
+                    rows.append(TaskListSerializer(task).data)
+            elif bucket == "completed" and task.task_status == Task.Status.COMPLETED:
+                rows.append(TaskListSerializer(task).data)
+        return Response(rows)
     return Response(TaskListSerializer(qs, many=True).data)
 
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def decide_department_request(request, pk):
-    """Approve or reject a task request sent to the current TL's department."""
+    """Approve or reject a pending cross-department task request."""
     decision = str(request.data.get("decision") or "").strip().lower()
     if decision not in {"approve", "reject"}:
         return Response({"detail": "Decision must be approve or reject."}, status=status.HTTP_400_BAD_REQUEST)
-    if not _is_tl(request):
-        return Response({"detail": "Only a team lead can decide department requests."}, status=status.HTTP_403_FORBIDDEN)
-
+    is_admin = _is_admin(request)
+    if not is_admin and not _is_tl(request):
+        return Response({"detail": "Only an admin or receiving team lead can decide department requests."}, status=status.HTTP_403_FORBIDDEN)
     employee = _current_employee(request)
+    decision_actor = request.user.instance
+    decision_actor_name = decision_actor.name
     with transaction.atomic():
         task = get_object_or_404(Task.objects.select_for_update(), pk=pk)
         creator = task.created_by_employee
@@ -671,9 +705,11 @@ def decide_department_request(request, pk):
             not creator
             or not task.assigned_to_id
             or not task.department
-            or task.department.strip().casefold() != (employee.department or "").strip().casefold()
             or (creator.department or "").strip().casefold() == task.department.strip().casefold()
-            or task.department_request_recipient_id != employee.id
+            or (not is_admin and (
+                task.department.strip().casefold() != (employee.department or "").strip().casefold()
+                or task.department_request_recipient_id != employee.id
+            ))
         ):
             return Response({"detail": "This task is not a request for your department."}, status=status.HTTP_403_FORBIDDEN)
         if task.department_request_status != Task.DepartmentRequestStatus.PENDING:
@@ -711,7 +747,7 @@ def decide_department_request(request, pk):
             task,
             request.user,
             ActivityLog.Action.EDITED,
-            details={"department_request_decision": decision, "decided_by": employee.name},
+            details={"department_request_decision": decision, "decided_by": decision_actor_name},
         )
 
     event_type = (
@@ -729,20 +765,28 @@ def decide_department_request(request, pk):
     send_notification(
         recipient=creator,
         title=f"Department task request {decision_label}",
-        message=f"{employee.name} {decision_label} your request for '{task.task_name}'.",
+        message=f"{decision_actor_name} {decision_label} your request for '{task.task_name}'.",
         event_type=event_type,
         action_url=action_url,
-        sender_name=employee.name,
+        sender_name=decision_actor_name,
     )
-    if decision == "approve" and task.assigned_to_id:
-        assignee_task_path = "/employee/recurring_tasks" if task.recurring_source_id else "/employee/normal_tasks"
+    interteam_activated = False
+    if task.inter_team_workflow_id:
+        from ..interteam import department_request_approved, department_request_rejected
+        if decision == "approve":
+            interteam_activated = department_request_approved(task)
+        else:
+            department_request_rejected(task)
+
+    if decision == "approve" and task.assigned_to_id and (not task.inter_team_workflow_id or interteam_activated):
+        assignee_task_path = "/employee/interteam_tasks" if task.inter_team_workflow_id else "/employee/recurring_tasks" if task.recurring_source_id else "/employee/normal_tasks"
         send_notification(
             recipient=task.assigned_to,
             title="External task approved",
             message=f"Your external task '{task.task_name}' was approved and is ready to work on.",
             event_type=Notification.EventType.TASK_ASSIGNED,
-            action_url=f"{assignee_task_path}?tab=external&task={task.pk}",
-            sender_name=employee.name,
+            action_url=f"{assignee_task_path}?tab={'list' if task.inter_team_workflow_id else 'external'}&task={task.pk}",
+            sender_name=decision_actor_name,
         )
     return Response(TaskListSerializer(task).data, status=status.HTTP_200_OK)
 
@@ -772,6 +816,10 @@ def quick_create_task(request):
     department = str(request.data.get("department") or "").strip()
     priority = request.data.get("priority") or "medium"
     status_val = request.data.get("task_status") or "not_started"
+    assignees_data = request.data.get("assignees")
+    if assignees_data is not None and not isinstance(assignees_data, list):
+        return Response({"detail": "Assignees must be a list."}, status=status.HTTP_400_BAD_REQUEST)
+    is_multi_assignee = bool(assignees_data)
     assigned_to_id = request.data.get("assigned_to")
     assigned_to_admin_id = request.data.get("assigned_to_admin")
     current_employee = _current_employee(request)
@@ -782,7 +830,9 @@ def quick_create_task(request):
     # employee, regardless of any client-supplied assignee. Team Leads can
     # delegate from their team or department workspaces, and department tasks
     # may remain unassigned until an assignee is selected.
-    if current_employee and (not _is_tl(request) or workspace_scope not in {"team", "department", "department_mine"}):
+    if current_employee and is_multi_assignee and (not _is_tl(request) or workspace_scope not in {"team", "department", "department_mine"}):
+        return Response({"detail": "Only admins or team leads creating from a team or department workspace can assign a task to multiple people."}, status=status.HTTP_403_FORBIDDEN)
+    if current_employee and not is_multi_assignee and (not _is_tl(request) or workspace_scope not in {"team", "department", "department_mine"}):
         assigned_to_id = current_employee.id
         assigned_to_admin_id = None
     start_date = request.data.get("start_date") or None
@@ -790,10 +840,47 @@ def quick_create_task(request):
     due_time = parse_due_time(request.data.get("due_time"))
     task_details = str(request.data.get("task_details") or "").strip()
 
-    # Calculate allotted_time from allotted_hours & allotted_minutes if provided
+    # Resolve each normal-task assignee and their individual hour allocation.
+    validated_assignees = []
+    if is_multi_assignee:
+        if len(assignees_data) < 2:
+            return Response({"detail": "Select at least two people for a multi-assignee task."}, status=status.HTTP_400_BAD_REQUEST)
+        seen_assignee_ids = set()
+        from decimal import Decimal, InvalidOperation
+        for item in assignees_data:
+            if not isinstance(item, dict):
+                return Response({"detail": "Each assignee must include an employee ID and allotted time."}, status=status.HTTP_400_BAD_REQUEST)
+            try:
+                employee_id = int(item.get("employee_id"))
+                person_hours = Decimal(str(item.get("allotted_time", "")))
+            except (TypeError, ValueError, InvalidOperation):
+                return Response({"detail": "Each assignee needs a valid employee ID and allotted time."}, status=status.HTTP_400_BAD_REQUEST)
+            if employee_id in seen_assignee_ids:
+                return Response({"detail": "An employee can only be assigned once to the same task."}, status=status.HTTP_400_BAD_REQUEST)
+            if not person_hours.is_finite() or person_hours < 0 or person_hours > Decimal("999999.99"):
+                return Response({"detail": "Each assignee's allotted time must be between 0 and 999999.99 hours."}, status=status.HTTP_400_BAD_REQUEST)
+            seen_assignee_ids.add(employee_id)
+            employee_query = Employee.objects.filter(pk=employee_id, is_active=True)
+            if _is_tl(request):
+                if workspace_scope in {"department", "department_mine"}:
+                    if not department:
+                        return Response({"detail": "Select the destination department."}, status=status.HTTP_400_BAD_REQUEST)
+                    employee_query = employee_query.filter(department__iexact=department)
+                else:
+                    employee_query = employee_query.filter(Q(pk=current_employee.id) | Q(belong_to_tl=current_employee))
+            employee = employee_query.first()
+            if employee is None:
+                return Response({"detail": "Choose active employees you are authorized to assign."}, status=status.HTTP_403_FORBIDDEN)
+            validated_assignees.append((employee, person_hours))
+        assigned_to_id = None
+        assigned_to_admin_id = None
+
+    # Calculate the task total from individual allocations when multi-assigned.
     allotted_time = 1.0
     try:
-        if "allotted_hours" in request.data or "allotted_minutes" in request.data:
+        if is_multi_assignee:
+            allotted_time = round(float(sum((hours for _, hours in validated_assignees), start=Decimal("0"))), 2)
+        elif "allotted_hours" in request.data or "allotted_minutes" in request.data:
             h = float(request.data.get("allotted_hours") or 0)
             m = float(request.data.get("allotted_minutes") or 0)
             if h < 0 or m < 0 or m >= 60:
@@ -868,30 +955,36 @@ def quick_create_task(request):
         assigned_by_employee = Employee.objects.filter(pk=reporter_id).first()
 
 
-    task = Task.objects.create(
-        task_name=task_name,
-        task_details=task_details,
-        project_name=project_name,
-        department=department,
-        priority=priority,
-        task_status=status_val,
-        assigned_to=emp,
-        assigned_to_admin=target_admin,
-        assigned_by_admin=assigned_by_admin,
-        assigned_by_employee=assigned_by_employee,
-        created_by_admin=request.user.instance if _is_admin(request) else None,
-        created_by_employee=None if _is_admin(request) else request.user.instance,
-        department_request_status=(
-            Task.DepartmentRequestStatus.PENDING
-            if current_employee and emp and department.casefold() != (current_employee.department or "").strip().casefold()
-            else Task.DepartmentRequestStatus.NOT_REQUESTED
-        ),
-        start_date=start_date,
-        assigned_date=timezone.localdate(),
-        due_date=due_date,
-        due_time=due_time,
-        allotted_time=allotted_time,
-    )
+    with transaction.atomic():
+        task = Task.objects.create(
+            task_name=task_name,
+            task_details=task_details,
+            project_name=project_name,
+            department=department or (validated_assignees[0][0].department if validated_assignees else ""),
+            priority=priority,
+            task_status=status_val,
+            assigned_to=emp,
+            assigned_to_admin=target_admin,
+            assigned_by_admin=assigned_by_admin,
+            assigned_by_employee=assigned_by_employee,
+            created_by_admin=request.user.instance if _is_admin(request) else None,
+            created_by_employee=None if _is_admin(request) else request.user.instance,
+            department_request_status=(
+                Task.DepartmentRequestStatus.PENDING
+                if current_employee and emp and department.casefold() != (current_employee.department or "").strip().casefold()
+                else Task.DepartmentRequestStatus.NOT_REQUESTED
+            ),
+            start_date=start_date,
+            assigned_date=timezone.localdate(),
+            due_date=due_date,
+            due_time=due_time,
+            allotted_time=allotted_time,
+        )
+        if is_multi_assignee:
+            TaskAssignment.objects.bulk_create([
+                TaskAssignment(task=task, employee=employee, allotted_time=person_hours)
+                for employee, person_hours in validated_assignees
+            ])
 
     log_activity(
         task,
@@ -912,6 +1005,18 @@ def quick_create_task(request):
             action_url=task_notification_url(task, assignee),
             sender_name=sender,
         )
+
+    if is_multi_assignee:
+        sender = getattr(request.user.instance, "name", "Management")
+        for employee, person_hours in validated_assignees:
+            send_notification(
+                recipient=employee,
+                title="New Task Assigned",
+                message=f"{sender} assigned you '{task.task_name}' ({person_hours} hours).",
+                event_type=Notification.EventType.TASK_ASSIGNED,
+                action_url=task_notification_url(task, employee),
+                sender_name=sender,
+            )
 
     return Response(TaskListSerializer(task).data, status=status.HTTP_201_CREATED)
 
@@ -1046,6 +1151,8 @@ def edit_task(request, pk):
     """
     try:
         task = get_object_or_404(Task, pk=pk)
+        if task.task_status == Task.Status.COMPLETED:
+            return Response({"detail": "Completed tasks are locked and cannot be edited."}, status=status.HTTP_409_CONFLICT)
         actor_kind, actor = _current_task_actor(request)
         is_creator = (
             actor_kind == "admin" and task.created_by_admin_id == actor.id
@@ -1053,15 +1160,30 @@ def edit_task(request, pk):
             actor_kind == "employee" and task.created_by_employee_id == actor.id
         )
         data = request.data
+        assignment = None
+        raw_assignment_id = data.get("assignment_id")
+        if raw_assignment_id not in (None, ""):
+            try:
+                assignment = task.assignments.select_related("employee", "admin").get(pk=int(raw_assignment_id))
+            except (TypeError, ValueError, TaskAssignment.DoesNotExist):
+                return Response({"detail": "Invalid task assignment."}, status=status.HTTP_404_NOT_FOUND)
+            if not is_creator and not (actor_kind == "employee" and assignment.employee_id == actor.id):
+                return Response({"detail": "You can only update your own task assignment."}, status=status.HTTP_403_FORBIDDEN)
 
-        is_department_request = bool(
-            actor_kind == "employee"
-            and _is_tl(request)
+        status_only = set(data.keys()) - {"assignment_id"} == {"task_status"}
+        completed_assignee = task.task_status == Task.Status.COMPLETED and _is_task_assignee(request, task)
+
+        is_cross_department_request = bool(
+            task.department_request_status == Task.DepartmentRequestStatus.PENDING
             and task.assigned_to_id
             and task.department
-            and task.department.casefold() == (actor.department or "").strip().casefold()
             and task.created_by_employee_id
             and (task.created_by_employee.department or "").strip().casefold() != task.department.casefold()
+        )
+        is_department_request = is_cross_department_request and (
+            (actor_kind == "employee" and _is_tl(request)
+             and task.department.casefold() == (actor.department or "").strip().casefold())
+            or actor_kind == "admin"
         )
         if is_department_request:
             if set(data.keys()) != {"assigned_to"}:
@@ -1090,12 +1212,15 @@ def edit_task(request, pk):
                 log_activity(task, request.user, ActivityLog.Action.ASSIGNED, details={"assigned_to": target_employee.name, "department_request": True})
             return Response(TaskListSerializer(task).data, status=status.HTTP_200_OK)
 
-        # Only the author may edit task details. The assigned employee may
-        # update status as they work; comments use the separate comments API.
-        if not is_creator and not (
-            set(data.keys()) == {"task_status"} and _is_task_assignee(request, task)
-        ):
+        # Completed work can be reopened or corrected by its assignee. Earlier
+        # in the workflow, only the creator edits task details and assignees
+        # can change their workflow status.
+        if not is_creator and not completed_assignee and not (status_only and _is_task_assignee(request, task)):
             return Response({"detail": "Only the task creator can edit its details."}, status=status.HTTP_403_FORBIDDEN)
+
+        requested_task_status = data.get("task_status") if "task_status" in data else None
+        if requested_task_status and requested_task_status not in Task.Status.values:
+            return Response({"detail": "Invalid task status."}, status=status.HTTP_400_BAD_REQUEST)
 
         # Store previous IDs to strictly ensure task_id and sub_task_id are NEVER changed
         original_task_id = task.task_id
@@ -1221,6 +1346,45 @@ def edit_task(request, pk):
             task.sub_task_id = original_sub_task_id
             task.save()
 
+            if requested_task_status and task.assignments.exists():
+                assignment_statuses = set(TaskAssignment.Status.values)
+                if requested_task_status in assignment_statuses:
+                    target_assignments = [assignment] if assignment and not is_creator else list(task.assignments.all())
+                    for target_assignment in target_assignments:
+                        target_assignment.status = requested_task_status
+                        fields = ["status"]
+                        if requested_task_status == TaskAssignment.Status.NOT_STARTED:
+                            target_assignment.task_sheet_link = ""
+                            target_assignment.employee_remarks = ""
+                            target_assignment.submitted_date = None
+                            target_assignment.quality_of_task = ""
+                            target_assignment.rating = None
+                            target_assignment.reviewer_remarks = ""
+                            target_assignment.reviewed_date = None
+                            target_assignment.reviewed_by_admin = None
+                            target_assignment.reviewed_by_employee = None
+                            fields.extend([
+                                "task_sheet_link", "employee_remarks", "submitted_date",
+                                "quality_of_task", "rating", "reviewer_remarks", "reviewed_date",
+                                "reviewed_by_admin", "reviewed_by_employee",
+                            ])
+                        target_assignment.save(update_fields=fields)
+                    if requested_task_status == TaskAssignment.Status.NOT_STARTED and (is_creator or assignment):
+                        task.task_sheet_link = ""
+                        task.employee_remarks = ""
+                        task.submitted_date = None
+                        task.quality_of_task = ""
+                        task.rating = None
+                        task.admin_remarks = ""
+                        task.reviewed_date = None
+                        task.reviewed_by_admin = None
+                        task.reviewed_by_employee = None
+                        task.save(update_fields=[
+                            "task_sheet_link", "employee_remarks", "submitted_date", "quality_of_task",
+                            "rating", "admin_remarks", "reviewed_date", "reviewed_by_admin", "reviewed_by_employee",
+                        ])
+                    task.sync_assignment_status()
+
             if notify_destination_leads:
                 notify_department_request_created(task)
 
@@ -1239,7 +1403,10 @@ def edit_task(request, pk):
             except Exception as log_err:
                 print(f"Failed to log activity: {log_err}")
 
-        return Response(TaskListSerializer(task).data, status=status.HTTP_200_OK)
+        return Response(
+            serialize_assignment_task(assignment) if assignment and not is_creator else TaskListSerializer(task).data,
+            status=status.HTTP_200_OK,
+        )
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -1289,6 +1456,8 @@ def task_attachments_view(request, pk):
     """POST/GET /api/tasks/<int:pk>/attachments/"""
     task = get_object_or_404(Task, pk=pk)
     if request.method == "POST":
+        if task.task_status == Task.Status.COMPLETED:
+            return Response({"detail": "Attachments cannot be changed after a task is completed."}, status=status.HTTP_409_CONFLICT)
         kind, actor = _current_task_actor(request)
         attachment_kwargs = {"uploaded_by": actor} if kind == "employee" else {"uploaded_by_admin": actor}
         files = request.FILES.getlist("attachments") or request.FILES.getlist("file") or request.FILES.getlist("attachment")

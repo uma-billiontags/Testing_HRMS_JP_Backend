@@ -31,9 +31,9 @@ def _is_task_assignee(request, task):
     """True if the logged-in principal is who this task is actually assigned to."""
     kind, actor = _current_task_actor(request)
     if kind == "employee":
-        return task.assigned_to_id == actor.id
+        return task.assigned_to_id == actor.id or task.assignments.filter(employee_id=actor.id).exists()
     if kind == "admin":
-        return task.assigned_to_admin_id == actor.id
+        return task.assigned_to_admin_id == actor.id or task.assignments.filter(admin_id=actor.id).exists()
     return False
 
 def _is_tl(request):
@@ -53,6 +53,13 @@ def _can_review_task(request, task):
     if _is_admin(request):
         return True
     employee = _current_employee(request)
+    if task.inter_team_workflow_id and employee:
+        workflow = task.inter_team_workflow
+        if workflow.created_by_employee_id == employee.id:
+            return True
+        if _is_tl(request) and task.assigned_to_id and task.assigned_to.belong_to_tl_id == employee.id:
+            return True
+        return False
     return bool(
         employee
         and _is_tl(request)
@@ -98,9 +105,10 @@ def task_list_queryset():
         .select_related(
             "assigned_to", "assigned_to__belong_to_tl", "assigned_to_admin",
             "assigned_by_admin", "assigned_by_employee", "reviewed_by_admin", "reviewed_by_employee",
-            "department_request_decided_by",
+            "department_request_decided_by", "inter_team_workflow",
         )
         .prefetch_related("attachments")
+        .prefetch_related("assignments__employee", "assignments__admin")
         .annotate(
             _has_active_session=Exists(
                 TimerSession.objects.filter(task=OuterRef("pk"), end_time__isnull=True)

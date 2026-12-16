@@ -73,6 +73,13 @@ class TaskListSerializer(serializers.ModelSerializer):
     created_by_name = serializers.SerializerMethodField()
     department_request_decided_by_name = serializers.SerializerMethodField()
     attachments = TaskAttachmentSerializer(many=True, read_only=True)
+    assignees = serializers.SerializerMethodField()
+    inter_team_task_id = serializers.SerializerMethodField()
+    inter_team_sequence = serializers.IntegerField(read_only=True)
+    inter_team_total_steps = serializers.SerializerMethodField()
+    inter_team_current_step = serializers.SerializerMethodField()
+    inter_team_status = serializers.SerializerMethodField()
+    inter_team_is_active = serializers.BooleanField(read_only=True)
 
     class Meta:
         model = Task
@@ -88,7 +95,41 @@ class TaskListSerializer(serializers.ModelSerializer):
             "task_sheet_link", "employee_remarks", "submitted_date",
             "quality_of_task", "rating", "admin_remarks", "reviewed_date", "approved_by_name",
             "rework_count", "has_active_session", "created_by_role", "created_by_name", "attachments", "cancel_reason",
-            "is_recurring", "recurring_source", "task_creation_attachments"
+            "is_recurring", "recurring_source", "task_creation_attachments", "assignees",
+            "inter_team_task_id", "inter_team_sequence", "inter_team_total_steps",
+            "inter_team_current_step", "inter_team_status", "inter_team_is_active",
+        ]
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if instance.inter_team_workflow_id:
+            data["task_id"] = instance.inter_team_workflow.workflow_id
+        return data
+
+    def get_inter_team_task_id(self, obj):
+        return obj.inter_team_workflow.workflow_id if obj.inter_team_workflow_id else None
+
+    def get_inter_team_total_steps(self, obj):
+        return obj.inter_team_workflow.total_steps if obj.inter_team_workflow_id else None
+
+    def get_inter_team_current_step(self, obj):
+        return obj.inter_team_workflow.current_step if obj.inter_team_workflow_id else None
+
+    def get_inter_team_status(self, obj):
+        return obj.inter_team_workflow.status if obj.inter_team_workflow_id else None
+
+    def get_assignees(self, obj):
+        return [
+            {
+                "id": assignment.id,
+                "employee_id": assignment.employee_id,
+                "admin_id": assignment.admin_id,
+                "name": assignment.assignee_name,
+                "role": assignment.assignee_role,
+                "allotted_time": str(assignment.allotted_time),
+                "status": assignment.status,
+            }
+            for assignment in obj.assignments.all()
         ]
 
     def get_reporter_key(self, obj):
@@ -136,11 +177,56 @@ class TaskListSerializer(serializers.ModelSerializer):
         return obj.created_by_role
 
     def get_has_active_session(self, obj):
-        # Falls back to a query only if the view forgot to use task_list_queryset()
-        # (shouldn't happen once every view is updated, but keeps this serializer safe).
+        # Falls back to a query only if the view forgot to use task_list_queryset().
         if hasattr(obj, "_has_active_session"):
             return obj._has_active_session
         return obj.sessions.filter(end_time__isnull=True).exists()
+
+
+def serialize_assignment_task(assignment):
+    """Return the shared task with fields scoped to one assignee's work row."""
+    data = TaskListSerializer(assignment.task).data
+    data.update({
+        "assignment_id": assignment.id,
+        "assigned_to": assignment.employee_id,
+        "assigned_to_admin": assignment.admin_id,
+        "assigned_to_name": assignment.assignee_name,
+        "assignee_role": assignment.assignee_role,
+        "allotted_time": str(assignment.allotted_time),
+        "task_status": assignment.status,
+        "total_time_taken": str(assignment.total_time_taken),
+        "remaining_or_over_time": str(assignment.allotted_time - assignment.total_time_taken),
+        "task_sheet_link": assignment.task_sheet_link,
+        "employee_remarks": assignment.employee_remarks,
+        "submitted_date": assignment.submitted_date,
+        "quality_of_task": assignment.quality_of_task,
+        "rating": assignment.rating,
+        "admin_remarks": assignment.reviewer_remarks,
+        "reviewed_date": assignment.reviewed_date,
+        "approved_by_name": (
+            assignment.reviewed_by_admin.name if assignment.reviewed_by_admin_id
+            else assignment.reviewed_by_employee.name if assignment.reviewed_by_employee_id
+            else None
+        ),
+        "rework_count": assignment.rework_count,
+    })
+    if assignment.employee_id:
+        data["has_active_session"] = assignment.task.sessions.filter(
+            employee_id=assignment.employee_id, end_time__isnull=True,
+        ).exists()
+        data["attachments"] = [
+            attachment for attachment in data.get("attachments", [])
+            if attachment.get("is_creation_attachment") or attachment.get("uploaded_by") == assignment.employee_id
+        ]
+    elif assignment.admin_id:
+        data["has_active_session"] = assignment.task.sessions.filter(
+            admin_id=assignment.admin_id, end_time__isnull=True,
+        ).exists()
+        data["attachments"] = [
+            attachment for attachment in data.get("attachments", [])
+            if attachment.get("is_creation_attachment") or attachment.get("uploaded_by_admin") == assignment.admin_id
+        ]
+    return data
 
 
 class TaskCreateSerializer(serializers.ModelSerializer):
@@ -299,6 +385,8 @@ class TaskCreateAssignSerializer(serializers.ModelSerializer):
 class RecurringTaskDefinitionSerializer(serializers.ModelSerializer):
     """Read view — used by the admin's recurring-tasks management screen."""
     assigned_to_name = serializers.SerializerMethodField()
+    created_by_name = serializers.SerializerMethodField()
+    can_manage = serializers.SerializerMethodField()
     assignee_role = serializers.SerializerMethodField()   # NEW — "employee" | "admin" | None
 
     class Meta:
@@ -308,7 +396,7 @@ class RecurringTaskDefinitionSerializer(serializers.ModelSerializer):
             "assigned_to", "assigned_to_admin", "assigned_to_name", "assignee_role",  # CHANGED
             "priority", "allotted_time", "frequency", "start_date", "end_date", "weekdays",
             "excluded_dates",  # <-- ADD THIS
-            "is_active", "created_at",
+            "is_active", "created_at", "created_by_name", "can_manage",
         ]
 
     def get_assigned_to_name(self, obj):
@@ -316,6 +404,22 @@ class RecurringTaskDefinitionSerializer(serializers.ModelSerializer):
 
     def get_assignee_role(self, obj):
         return obj.assignee_role
+
+    def get_created_by_name(self, obj):
+        if obj.created_by_admin_id:
+            return obj.created_by_admin.name
+        if obj.created_by_employee_id:
+            return obj.created_by_employee.name
+        return "â€”"
+
+    def get_can_manage(self, obj):
+        request = self.context.get("request")
+        principal = getattr(request.user, "instance", None) if request else None
+        if principal is None:
+            return False
+        if getattr(request.user, "role", None) == "admin":
+            return obj.created_by_admin_id == principal.id
+        return obj.created_by_employee_id == principal.id
 
 
 class RecurringTaskDefinitionCreateSerializer(serializers.ModelSerializer):

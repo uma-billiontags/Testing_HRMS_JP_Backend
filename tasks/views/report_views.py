@@ -6,9 +6,9 @@ from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
-from ..models import Task, TimerSession, TaskPauseLog
+from ..models import Task, TaskAssignment, TaskRequest, TimerSession, TaskPauseLog
 from accounts.models import Employee, Admin
-from ..serializers import ( TaskListSerializer )
+from ..serializers import TaskListSerializer, serialize_assignment_task
 from django.db import models as db_models  # aliased so it doesn't clash with the `models` you already reference via Task etc.
 from tasks.views.utils import _is_admin, _current_employee, _current_admin, _is_tl, task_list_queryset
 
@@ -70,6 +70,13 @@ def get_admin_reports(request):
 
     total = tasks.count()
     completed = tasks.filter(task_status=Task.Status.COMPLETED).count()
+    in_progress = tasks.filter(task_status=Task.Status.IN_PROGRESS).count()
+    normal_tasks = tasks.filter(recurring_source__isnull=True, inter_team_workflow__isnull=True).count()
+    recurring_tasks = tasks.filter(recurring_source__isnull=False).count()
+    interteam_tasks = tasks.filter(inter_team_workflow__isnull=False).count()
+    awaiting_department_approval = tasks.filter(
+        department_request_status=Task.DepartmentRequestStatus.PENDING
+    ).count()
     overdue = tasks.filter(due_date__lt=timezone.now().date()).exclude(
         task_status__in=[Task.Status.COMPLETED, Task.Status.CANCELLED]
     ).count()
@@ -99,9 +106,14 @@ def get_admin_reports(request):
     return Response({
         "summary": {
             "total_tasks": total,
+            "normal_tasks": normal_tasks,
+            "recurring_tasks": recurring_tasks,
+            "interteam_tasks": interteam_tasks,
+            "in_progress": in_progress,
             "completed": completed,
             "completion_rate": round((completed / total) * 100, 1) if total else 0,
             "overdue": overdue,
+            "awaiting_department_approval": awaiting_department_approval,
             "total_hours": float(total_hours),
             "avg_rating": round(avg_rating, 2) if avg_rating else None,
             "monthly_assigned_hours": round(month_assigned_hours, 2),
@@ -123,17 +135,100 @@ def get_my_reports(request):
     if employee is None:
         return Response({"detail": "Employees only."}, status=status.HTTP_403_FORBIDDEN)
 
-    tasks = task_list_queryset().filter(assigned_to=employee) 
-    total = tasks.count()
-    completed = tasks.filter(task_status=Task.Status.COMPLETED).count()
-    total_hours = tasks.aggregate(total=db_models.Sum("total_time_taken"))["total"] or 0
-    avg_rating = tasks.exclude(rating__isnull=True).aggregate(avg=db_models.Avg("rating"))["avg"]
-    by_quality = list(
-        tasks.exclude(quality_of_task="").values("quality_of_task").annotate(count=db_models.Count("id"))
+    tasks = task_list_queryset().filter(assigned_to=employee)
+    assignments = TaskAssignment.objects.filter(
+        employee=employee, task__recurring_source__isnull=True,
+    ).select_related("task")
+    total = tasks.count() + assignments.count()
+    completed = tasks.filter(task_status=Task.Status.COMPLETED).count() + assignments.filter(status=TaskAssignment.Status.COMPLETED).count()
+    total_hours = (tasks.aggregate(total=db_models.Sum("total_time_taken"))["total"] or 0) + (assignments.aggregate(total=db_models.Sum("total_time_taken"))["total"] or 0)
+    legacy_rating = tasks.exclude(rating__isnull=True).aggregate(avg=db_models.Avg("rating"), count=db_models.Count("rating"))
+    assignment_rating = assignments.exclude(rating__isnull=True).aggregate(avg=db_models.Avg("rating"), count=db_models.Count("rating"))
+    rating_count = (legacy_rating["count"] or 0) + (assignment_rating["count"] or 0)
+    avg_rating = (
+        ((legacy_rating["avg"] or 0) * (legacy_rating["count"] or 0)
+         + (assignment_rating["avg"] or 0) * (assignment_rating["count"] or 0)) / rating_count
+        if rating_count else None
+    )
+    quality_counts = {}
+    for row in tasks.exclude(quality_of_task="").values("quality_of_task").annotate(count=db_models.Count("id")):
+        quality_counts[row["quality_of_task"]] = quality_counts.get(row["quality_of_task"], 0) + row["count"]
+    for row in assignments.exclude(quality_of_task="").values("quality_of_task").annotate(count=db_models.Count("id")):
+        quality_counts[row["quality_of_task"]] = quality_counts.get(row["quality_of_task"], 0) + row["count"]
+    by_quality = [{"quality_of_task": quality, "count": count} for quality, count in quality_counts.items()]
+
+    now_date = timezone.localdate() if hasattr(timezone, "localdate") else timezone.now().date()
+    normal_tasks = (
+        tasks.filter(recurring_source__isnull=True, inter_team_workflow__isnull=True).count()
+        + assignments.filter(task__inter_team_workflow__isnull=True).count()
+    )
+    recurring_tasks = tasks.filter(recurring_source__isnull=False).count()
+    interteam_tasks = (
+        tasks.filter(inter_team_workflow__isnull=False).count()
+        + assignments.filter(task__inter_team_workflow__isnull=False).count()
+    )
+    in_progress = (
+        tasks.filter(task_status=Task.Status.IN_PROGRESS).count()
+        + assignments.filter(status=TaskAssignment.Status.IN_PROGRESS).count()
+    )
+    overdue = (
+        tasks.filter(due_date__lt=now_date)
+        .exclude(task_status__in=[Task.Status.COMPLETED, Task.Status.CANCELLED])
+        .count()
+        + assignments.filter(task__due_date__lt=now_date)
+        .exclude(status=TaskAssignment.Status.COMPLETED)
+        .exclude(task__task_status=Task.Status.CANCELLED)
+        .count()
     )
 
+    is_tl_user = _is_tl(employee)
+    review_pending = 0
+    awaiting_department_approval = 0
+    if is_tl_user:
+        tl_non_interteam_review = task_list_queryset().filter(inter_team_workflow__isnull=True).filter(
+            db_models.Q(
+                assigned_to__belong_to_tl=employee,
+                task_status__in=[Task.Status.SUBMITTED, Task.Status.RESUBMITTED],
+            )
+            | db_models.Q(
+                assignments__employee__belong_to_tl=employee,
+                assignments__status__in=[TaskAssignment.Status.SUBMITTED, TaskAssignment.Status.RESUBMITTED],
+            )
+        ).distinct().count()
+        tl_interteam_review = task_list_queryset().filter(
+            inter_team_workflow__status="submitted",
+            task_status__in=[Task.Status.SUBMITTED, Task.Status.RESUBMITTED],
+        ).filter(
+            db_models.Q(inter_team_workflow__created_by_employee=employee)
+            | db_models.Q(assigned_to__belong_to_tl=employee)
+        ).distinct().count()
+        review_pending = tl_non_interteam_review + tl_interteam_review
+
+        emp_dept_clean = (employee.department or "").strip()
+        dept_filter = db_models.Q(department_request_recipient=employee)
+        if emp_dept_clean:
+            dept_filter |= db_models.Q(department__iexact=emp_dept_clean)
+        awaiting_department_approval = task_list_queryset().filter(
+            department_request_status=Task.DepartmentRequestStatus.PENDING
+        ).filter(dept_filter).distinct().count()
+
+    pending_reqs_qs = TaskRequest.objects.filter(
+        decision_status=TaskRequest.DecisionStatus.PENDING
+    ).filter(
+        db_models.Q(recipient_employee=employee) | db_models.Q(created_by_employee=employee)
+    )
+    awaiting_requirement_requests = pending_reqs_qs.count()
+    emp_dept_clean = (employee.department or "").strip()
+    if emp_dept_clean:
+        awaiting_internal_requests = pending_reqs_qs.filter(
+            created_by_employee__department__iexact=emp_dept_clean,
+            recipient_employee__department__iexact=emp_dept_clean,
+        ).count()
+    else:
+        awaiting_internal_requests = 0
+    awaiting_external_requests = awaiting_requirement_requests - awaiting_internal_requests
+
     # Monthly tracking for logged-in employee (Mon-Sat 8h/day, Sun holiday)
-    now_date = timezone.localdate() if hasattr(timezone, "localdate") else timezone.now().date()
     month_cap = _calculate_month_work_capacity(now_date.year, now_date.month)
     month_start = datetime.date(now_date.year, now_date.month, 1)
     month_end = datetime.date(now_date.year, now_date.month, month_cap["total_days"])
@@ -141,14 +236,28 @@ def get_my_reports(request):
         db_models.Q(due_date__range=(month_start, month_end)) |
         db_models.Q(due_date__isnull=True, assigned_date__range=(month_start, month_end))
     )
-    month_assigned_hours = float(month_tasks.aggregate(t=db_models.Sum("allotted_time"))["t"] or 0)
+    month_assignments = assignments.filter(
+        db_models.Q(task__due_date__range=(month_start, month_end)) |
+        db_models.Q(task__due_date__isnull=True, task__assigned_date__range=(month_start, month_end))
+    )
+    month_assigned_hours = float(month_tasks.aggregate(t=db_models.Sum("allotted_time"))["t"] or 0) + float(month_assignments.aggregate(t=db_models.Sum("allotted_time"))["t"] or 0)
     month_capacity_percentage = round((month_assigned_hours / month_cap["total_working_hours"]) * 100, 1) if month_cap["total_working_hours"] else 0
     
     return Response({
         "summary": {
             "total_tasks": total,
+            "normal_tasks": normal_tasks,
+            "recurring_tasks": recurring_tasks,
+            "interteam_tasks": interteam_tasks,
+            "in_progress": in_progress,
+            "overdue": overdue,
             "completed": completed,
             "completion_rate": round((completed / total) * 100, 1) if total else 0,
+            "review_pending": review_pending,
+            "awaiting_department_approval": awaiting_department_approval,
+            "awaiting_requirement_requests": awaiting_requirement_requests,
+            "awaiting_internal_requests": awaiting_internal_requests,
+            "awaiting_external_requests": awaiting_external_requests,
             "total_hours": float(total_hours),
             "avg_rating": round(avg_rating, 2) if avg_rating else None,
             "monthly_assigned_hours": round(month_assigned_hours, 2),
@@ -158,7 +267,9 @@ def get_my_reports(request):
             "month_name": month_cap["month_name"],
         },
         "by_quality": by_quality,
-        "tasks": TaskListSerializer(tasks.order_by("-assigned_date"), many=True).data,
+        "tasks": list(TaskListSerializer(tasks.order_by("-assigned_date"), many=True).data) + [
+            serialize_assignment_task(assignment) for assignment in assignments.order_by("-task__assigned_date")
+        ],
     })
     
 
@@ -529,6 +640,7 @@ def get_assigned_hours_tracking(request):
     actor_role = "all"
 
     employees_list = []
+    base_assignments = TaskAssignment.objects.none()
     if is_tl_user:
         team_employees = Employee.objects.filter(is_active=True).filter(
             db_models.Q(pk=current_emp.id) | db_models.Q(belong_to_tl=current_emp)
@@ -536,6 +648,7 @@ def get_assigned_hours_tracking(request):
         employees_list = list(team_employees.values("id", "name", "department"))
         if employee_param == "team":
             base_tasks = task_list_queryset().filter(assigned_to__in=team_employees)
+            base_assignments = TaskAssignment.objects.filter(employee__in=team_employees, task__recurring_source__isnull=True)
             actor_id = "team"
             actor_name = "My Team"
             actor_role = "team"
@@ -544,17 +657,20 @@ def get_assigned_hours_tracking(request):
             if selected_emp is None:
                 return Response({"detail": "You can only view your own team."}, status=status.HTTP_403_FORBIDDEN)
             base_tasks = task_list_queryset().filter(assigned_to=selected_emp)
+            base_assignments = TaskAssignment.objects.filter(employee=selected_emp, task__recurring_source__isnull=True)
             actor_id = selected_emp.id
             actor_name = selected_emp.name
             actor_role = "employee"
         else:
             base_tasks = task_list_queryset().filter(assigned_to=current_emp)
+            base_assignments = TaskAssignment.objects.filter(employee=current_emp, task__recurring_source__isnull=True)
             actor_id = current_emp.id
             actor_name = current_emp.name
             actor_role = "employee"
     elif not is_admin:
         # Regular employee viewing their own data only.
         base_tasks = task_list_queryset().filter(assigned_to=current_emp)
+        base_assignments = TaskAssignment.objects.filter(employee=current_emp, task__recurring_source__isnull=True)
         actor_id = current_emp.id
         actor_name = current_emp.name
         actor_role = "employee"
@@ -567,6 +683,7 @@ def get_assigned_hours_tracking(request):
         if employee_param and employee_param.isdigit():
             emp = get_object_or_404(Employee, pk=int(employee_param))
             base_tasks = task_list_queryset().filter(assigned_to=emp)
+            base_assignments = TaskAssignment.objects.filter(employee=emp, task__recurring_source__isnull=True)
             actor_id = emp.id
             actor_name = emp.name
             actor_role = "employee"
@@ -577,6 +694,7 @@ def get_assigned_hours_tracking(request):
             actor_role = "admin"
         else:
             base_tasks = task_list_queryset().filter(assigned_to__isnull=False)
+            base_assignments = TaskAssignment.objects.filter(employee__is_active=True, task__recurring_source__isnull=True)
             actor_id = "all"
             actor_name = "All Employees"
             actor_role = "all"
@@ -599,7 +717,11 @@ def get_assigned_hours_tracking(request):
         db_models.Q(due_date__range=(month_start, month_end)) |
         db_models.Q(due_date__isnull=True, assigned_date__range=(month_start, month_end))
     )
-    total_month_assigned = float(month_tasks.aggregate(t=db_models.Sum("allotted_time"))["t"] or 0)
+    month_assignments = base_assignments.filter(
+        db_models.Q(task__due_date__range=(month_start, month_end)) |
+        db_models.Q(task__due_date__isnull=True, task__assigned_date__range=(month_start, month_end))
+    )
+    total_month_assigned = float(month_tasks.aggregate(t=db_models.Sum("allotted_time"))["t"] or 0) + float(month_assignments.aggregate(t=db_models.Sum("allotted_time"))["t"] or 0)
     
     single_month_hours = month_cap["total_working_hours"]
     team_month_hours = round(single_month_hours * (active_employees_count if is_aggregate else 1), 2)
@@ -616,6 +738,10 @@ def get_assigned_hours_tracking(request):
             db_models.Q(due_date__isnull=True, assigned_date__range=(monday, sunday))
         ).select_related("assigned_to", "assigned_to_admin")
     )
+    week_assignments = list(base_assignments.filter(
+        db_models.Q(task__due_date__range=(monday, sunday)) |
+        db_models.Q(task__due_date__isnull=True, task__assigned_date__range=(monday, sunday))
+    ).select_related("task", "employee"))
 
     days = []
     for i in range(7):
@@ -629,7 +755,15 @@ def get_assigned_hours_tracking(request):
             t for t in week_tasks
             if (t.due_date == day_date) or (t.due_date is None and t.assigned_date == day_date)
         ]
-        assigned_hours = round(sum(float(t.allotted_time or 0) for t in day_tasks), 2)
+        day_assignments = [
+            assignment for assignment in week_assignments
+            if (assignment.task.due_date == day_date)
+            or (assignment.task.due_date is None and assignment.task.assigned_date == day_date)
+        ]
+        assigned_hours = round(
+            sum(float(t.allotted_time or 0) for t in day_tasks)
+            + sum(float(assignment.allotted_time or 0) for assignment in day_assignments), 2
+        )
         avg_assigned_hours = round(assigned_hours / (active_employees_count if is_aggregate else 1), 2)
 
         available_hours = round(max(0.0, target_work_hours - (avg_assigned_hours if is_aggregate else assigned_hours)), 2)
@@ -648,7 +782,7 @@ def get_assigned_hours_tracking(request):
             "average_assigned_hours": avg_assigned_hours,
             "available_hours": available_hours,
             "overtime_hours": overtime_hours,
-            "task_count": len(day_tasks),
+            "task_count": len(day_tasks) + len(day_assignments),
             "tasks": [
                 {
                     "id": t.id,
@@ -661,6 +795,19 @@ def get_assigned_hours_tracking(request):
                     "status": t.task_status,
                 }
                 for t in day_tasks
+            ] + [
+                {
+                    "id": assignment.task_id,
+                    "assignment_id": assignment.id,
+                    "task_id": assignment.task.task_id,
+                    "sub_task_id": assignment.task.sub_task_id,
+                    "task_name": assignment.task.task_name,
+                    "allotted_time": float(assignment.allotted_time),
+                    "assignee_name": assignment.assignee_name,
+                    "priority": assignment.task.priority,
+                    "status": assignment.status,
+                }
+                for assignment in day_assignments
             ],
         })
 
@@ -678,13 +825,22 @@ def get_assigned_hours_tracking(request):
     employee_week_tracking = []
     for chart_employee in chart_employees:
         employee_tasks = [t for t in week_tasks if t.assigned_to_id == chart_employee.id]
+        employee_assignments = [assignment for assignment in week_assignments if assignment.employee_id == chart_employee.id]
         for day in days:
             day_tasks = [
                 t for t in employee_tasks
                 if (t.due_date and t.due_date.strftime("%Y-%m-%d") == day["date"])
                 or (not t.due_date and t.assigned_date and t.assigned_date.strftime("%Y-%m-%d") == day["date"])
             ]
-            assigned = round(sum(float(t.allotted_time or 0) for t in day_tasks), 2)
+            day_assignments = [
+                assignment for assignment in employee_assignments
+                if (assignment.task.due_date and assignment.task.due_date.strftime("%Y-%m-%d") == day["date"])
+                or (not assignment.task.due_date and assignment.task.assigned_date and assignment.task.assigned_date.strftime("%Y-%m-%d") == day["date"])
+            ]
+            assigned = round(
+                sum(float(t.allotted_time or 0) for t in day_tasks)
+                + sum(float(assignment.allotted_time or 0) for assignment in day_assignments), 2
+            )
             employee_week_tracking.append({
                 "employee_id": chart_employee.id,
                 "employee_name": chart_employee.name,
@@ -695,12 +851,18 @@ def get_assigned_hours_tracking(request):
                 "is_sunday": day["is_sunday"],
                 "assigned_hours": assigned,
                 "target_hours": 0 if day["is_sunday"] else 8,
-                "task_count": len(day_tasks),
+                "task_count": len(day_tasks) + len(day_assignments),
                 "tasks": [
                     {"id": t.id, "task_id": t.task_id, "sub_task_id": t.sub_task_id,
                      "task_name": t.task_name, "allotted_time": float(t.allotted_time or 0),
                      "status": t.task_status, "priority": t.priority}
                     for t in day_tasks
+                ] + [
+                    {"id": assignment.task_id, "assignment_id": assignment.id,
+                     "task_id": assignment.task.task_id, "sub_task_id": assignment.task.sub_task_id,
+                     "task_name": assignment.task.task_name, "allotted_time": float(assignment.allotted_time),
+                     "status": assignment.status, "priority": assignment.task.priority}
+                    for assignment in day_assignments
                 ],
             })
 
@@ -737,7 +899,7 @@ def get_assigned_hours_tracking(request):
             "average_assigned_hours": avg_month_assigned,
             "capacity_percentage": month_utilization,
             "remaining_hours": round(max(0.0, team_month_hours - total_month_assigned), 2),
-            "task_count": month_tasks.count(),
+            "task_count": month_tasks.count() + month_assignments.count(),
         },
         "week_tracking": {
             "week_start": monday.strftime("%Y-%m-%d"),

@@ -11,13 +11,13 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 
 from accounts.models import Employee
-from ..models import Task, TimerSession, TaskAttachment, TaskPauseLog, Notification
+from ..models import Task, TaskAssignment, TimerSession, TaskAttachment, TaskPauseLog, Notification
 from ..notification_utils import send_notification, task_notification_url
 from ..activity import ActivityLog, log_activity
 from django.db import transaction
 from ..activity import ActivityLog, log_activity
 from ..serializers import (
-    TaskListSerializer, TimerSessionSerializer, TaskSubmitSerializer,
+    TaskListSerializer, TimerSessionSerializer, TaskSubmitSerializer, serialize_assignment_task,
 )
 
 from .utils import _is_admin, _current_task_actor, _is_task_assignee, timezone_now, _employee_is_checked_in
@@ -106,6 +106,16 @@ def _checkin_required_response(request, kind):
     return None
 
 
+def _interteam_step_blocked(task):
+    if not task.inter_team_workflow_id:
+        return False
+    return (
+        not task.inter_team_is_active
+        or task.inter_team_workflow.status == "completed"
+        or task.task_status == Task.Status.COMPLETED
+    )
+
+
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def start_task(request, pk):
@@ -117,13 +127,21 @@ def start_task(request, pk):
         return checkin_response
 
     task = get_object_or_404(Task, pk=pk)
+    if _interteam_step_blocked(task):
+        return Response({"detail": "This series is not active yet."}, status=status.HTTP_409_CONFLICT)
+    assignment = (
+        TaskAssignment.objects.select_related("employee", "admin", "task")
+        .filter(task=task, employee=actor).first()
+        if kind == "employee" else None
+    )
     if not (_is_admin(request) or _is_task_assignee(request, task)):
         return Response({"detail": "This task isn't assigned to you."}, status=status.HTTP_403_FORBIDDEN)
     pending_request_response = _external_request_pending_response(request, task)
     if pending_request_response:
         return pending_request_response
 
-    if task.task_status != Task.Status.NOT_STARTED:
+    current_status = assignment.status if assignment else task.task_status
+    if current_status != Task.Status.NOT_STARTED:
         return Response({"detail": "This task has already been started. Use Resume instead."}, status=status.HTTP_400_BAD_REQUEST)
 
     with transaction.atomic():
@@ -135,16 +153,19 @@ def start_task(request, pk):
             return Response({"detail": "You already have an active timer running on another task. Pause or submit it first."}, status=status.HTTP_409_CONFLICT)
 
         # ✅ FIX: If there was a leftover open session on this task, close it cleanly
-        task.sessions.filter(end_time__isnull=True).update(end_time=timezone_now())
-        TaskPauseLog.objects.filter(task=task, end_time__isnull=True).update(end_time=timezone_now())
+        task.sessions.filter(end_time__isnull=True, **owner_filter).update(end_time=timezone_now())
+        TaskPauseLog.objects.filter(task=task, end_time__isnull=True, **owner_filter).update(end_time=timezone_now())
 
         session_kwargs = {"task": task, **owner_filter}
         TimerSession.objects.create(**session_kwargs)
         task.task_status = Task.Status.IN_PROGRESS
         task.save(update_fields=["task_status"])
+        if assignment:
+            assignment.status = TaskAssignment.Status.IN_PROGRESS
+            assignment.save(update_fields=["status"])
         log_activity(task, request.user, ActivityLog.Action.STARTED, from_status="not_started", to_status="in_progress")
 
-    return Response(TaskListSerializer(task).data)
+    return Response(serialize_assignment_task(assignment) if assignment else TaskListSerializer(task).data)
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
@@ -157,6 +178,9 @@ def pause_task(request, pk):
         return checkin_response
 
     task = get_object_or_404(Task, pk=pk)
+    if _interteam_step_blocked(task):
+        return Response({"detail": "This series is not active yet."}, status=status.HTTP_409_CONFLICT)
+    assignment = TaskAssignment.objects.filter(task=task, employee=actor).first() if kind == "employee" else None
     if not (_is_admin(request) or _is_task_assignee(request, task)):
         return Response({"detail": "This task isn't assigned to you."}, status=status.HTTP_403_FORBIDDEN)
     pending_request_response = _external_request_pending_response(request, task)
@@ -164,9 +188,14 @@ def pause_task(request, pk):
         return pending_request_response
 
     owner_filter = _get_task_owner_filter(request, task, kind, actor)
-    session = TimerSession.objects.filter(task=task, end_time__isnull=True).first()
+    session = TimerSession.objects.filter(task=task, end_time__isnull=True, **owner_filter).first()
     if not session:
         # If no active session, still transition status to paused
+        if assignment:
+            assignment.status = TaskAssignment.Status.PAUSED
+            assignment.save(update_fields=["status"])
+            task.sync_assignment_status()
+            return Response(serialize_assignment_task(assignment))
         task.task_status = Task.Status.PAUSED
         task.save(update_fields=["task_status"])
         return Response(TaskListSerializer(task).data)
@@ -191,9 +220,13 @@ def pause_task(request, pk):
         task.task_status = Task.Status.PAUSED
         task.save(update_fields=["task_status"])
         task.recalc_total_time()
+        if assignment:
+            assignment.status = TaskAssignment.Status.PAUSED
+            assignment.recalc_total_time()
+            task.sync_assignment_status()
 
         # Close any previous open pause log for this task
-        TaskPauseLog.objects.filter(task=task, end_time__isnull=True).update(end_time=timezone_now())
+        TaskPauseLog.objects.filter(task=task, end_time__isnull=True, **owner_filter).update(end_time=timezone_now())
 
         pause_log = TaskPauseLog.objects.create(
             task=task,
@@ -217,7 +250,7 @@ def pause_task(request, pk):
             },
         )
 
-    data = TaskListSerializer(task).data
+    data = serialize_assignment_task(assignment) if assignment else TaskListSerializer(task).data
     data["active_pause"] = {
         "id": pause_log.id,
         "pause_type": pause_log.pause_type,
@@ -240,13 +273,17 @@ def resume_task(request, pk):
         return checkin_response
 
     task = get_object_or_404(Task, pk=pk)
+    if _interteam_step_blocked(task):
+        return Response({"detail": "This series is not active yet."}, status=status.HTTP_409_CONFLICT)
+    assignment = TaskAssignment.objects.filter(task=task, employee=actor).first() if kind == "employee" else None
     if not (_is_admin(request) or _is_task_assignee(request, task)):
         return Response({"detail": "This task isn't assigned to you."}, status=status.HTTP_403_FORBIDDEN)
     pending_request_response = _external_request_pending_response(request, task)
     if pending_request_response:
         return pending_request_response
 
-    if task.task_status not in (Task.Status.PAUSED, Task.Status.REWORK_NEEDED, Task.Status.IN_PROGRESS):
+    current_status = assignment.status if assignment else task.task_status
+    if current_status not in (Task.Status.PAUSED, Task.Status.REWORK_NEEDED, Task.Status.IN_PROGRESS):
         return Response({"detail": "This task isn't paused or in progress, so it can't be resumed."}, status=status.HTTP_400_BAD_REQUEST)
 
     with transaction.atomic():
@@ -261,10 +298,10 @@ def resume_task(request, pk):
             return Response({"detail": "This task's timer is already running."}, status=status.HTTP_409_CONFLICT)
 
         # Clear orphaned sessions before opening the resumed session.
-        task.sessions.filter(end_time__isnull=True).update(end_time=timezone_now())
+        task.sessions.filter(end_time__isnull=True, **owner_filter).update(end_time=timezone_now())
         
         # Close any open pause logs for this task
-        open_pauses = TaskPauseLog.objects.filter(task=task, end_time__isnull=True)
+        open_pauses = TaskPauseLog.objects.filter(task=task, end_time__isnull=True, **owner_filter)
         pause_duration = 0
         for p in open_pauses:
             p.close()
@@ -272,10 +309,14 @@ def resume_task(request, pk):
 
         from_status = task.task_status
         session = TimerSession.objects.create(
-            task=task, is_rework_session=(task.task_status == Task.Status.REWORK_NEEDED), **owner_filter
+            task=task, is_rework_session=(current_status == Task.Status.REWORK_NEEDED), **owner_filter
         )
         task.task_status = Task.Status.IN_PROGRESS
         task.save(update_fields=["task_status"])
+        if assignment:
+            assignment.status = TaskAssignment.Status.IN_PROGRESS
+            assignment.save(update_fields=["status"])
+            task.sync_assignment_status()
         log_activity(
             task, request.user, ActivityLog.Action.RESUMED,
             from_status=from_status, to_status="in_progress",
@@ -286,7 +327,7 @@ def resume_task(request, pk):
             },
         )
 
-    return Response(TaskListSerializer(task).data)
+    return Response(serialize_assignment_task(assignment) if assignment else TaskListSerializer(task).data)
 
 
 @api_view(["POST"])
@@ -300,6 +341,9 @@ def submit_task(request, pk):
         return checkin_response
 
     task = get_object_or_404(Task, pk=pk)
+    if _interteam_step_blocked(task):
+        return Response({"detail": "This series is not active yet."}, status=status.HTTP_409_CONFLICT)
+    assignment = TaskAssignment.objects.filter(task=task, employee=actor).first() if kind == "employee" else None
     if not (_is_admin(request) or _is_task_assignee(request, task)):
         return Response({"detail": "This task isn't assigned to you."}, status=status.HTTP_403_FORBIDDEN)
     pending_request_response = _external_request_pending_response(request, task)
@@ -307,8 +351,17 @@ def submit_task(request, pk):
         return pending_request_response
 
     resubmission_statuses = (Task.Status.SUBMITTED, Task.Status.RESUBMITTED)
-    is_resubmission = task.task_status in resubmission_statuses
-    if not is_resubmission and task.task_status not in (Task.Status.IN_PROGRESS, Task.Status.PAUSED, Task.Status.NOT_STARTED):
+    current_status = assignment.status if assignment else task.task_status
+    is_resubmission = (
+        current_status == TaskAssignment.Status.REWORK_NEEDED
+        if assignment
+        else current_status in (Task.Status.REWORK_NEEDED, *resubmission_statuses)
+    )
+    allowed_statuses = (
+        (TaskAssignment.Status.IN_PROGRESS, TaskAssignment.Status.PAUSED, TaskAssignment.Status.NOT_STARTED, TaskAssignment.Status.REWORK_NEEDED)
+        if assignment else (Task.Status.IN_PROGRESS, Task.Status.PAUSED, Task.Status.NOT_STARTED, Task.Status.REWORK_NEEDED)
+    )
+    if not is_resubmission and current_status not in allowed_statuses:
         return Response({"detail": "This task must be in progress or paused to submit it."}, status=status.HTTP_400_BAD_REQUEST)
 
     raw_delete_ids = request.data.get("delete_attachment_ids", "[]")
@@ -345,10 +398,15 @@ def submit_task(request, pk):
                 {"detail": "Enter a valid link starting with https:// or http://."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-    has_existing_submission_attachment = TaskAttachment.objects.filter(
+    existing_submission_attachments = TaskAttachment.objects.filter(
         task=task,
         is_creation_attachment=False,
-    ).exclude(pk__in=delete_attachment_ids).exists()
+    )
+    if assignment and assignment.employee_id:
+        existing_submission_attachments = existing_submission_attachments.filter(uploaded_by_id=assignment.employee_id)
+    elif assignment and assignment.admin_id:
+        existing_submission_attachments = existing_submission_attachments.filter(uploaded_by_admin_id=assignment.admin_id)
+    has_existing_submission_attachment = existing_submission_attachments.exclude(pk__in=delete_attachment_ids).exists()
     has_new_submission_attachment = bool(request.FILES.getlist("attachments"))
     if not task_sheet_link and not employee_remarks and not (
         has_existing_submission_attachment or has_new_submission_attachment
@@ -361,19 +419,31 @@ def submit_task(request, pk):
     owner_filter = _get_task_owner_filter(request, task, kind, actor)
 
     with transaction.atomic():
-        open_session = TimerSession.objects.filter(task=task, end_time__isnull=True).first()
+        owner_filter = _get_task_owner_filter(request, task, kind, actor)
+        open_session = TimerSession.objects.filter(task=task, end_time__isnull=True, **owner_filter).first()
         if open_session:
             open_session.close()
 
         # Close any open pause log
-        TaskPauseLog.objects.filter(task=task, end_time__isnull=True).update(end_time=timezone_now())
+        TaskPauseLog.objects.filter(task=task, end_time__isnull=True, **owner_filter).update(end_time=timezone_now())
 
         from_status = task.task_status
-        task.task_sheet_link = task_sheet_link
-        task.employee_remarks = employee_remarks
-        task.submitted_date = timezone_now()
-        task.task_status = Task.Status.RESUBMITTED if is_resubmission or task.rework_count > 0 else Task.Status.SUBMITTED
-        task.save(update_fields=["task_sheet_link", "employee_remarks", "submitted_date", "task_status"])
+        submission_status = TaskAssignment.Status.RESUBMITTED if assignment and (is_resubmission or assignment.rework_count > 0) else TaskAssignment.Status.SUBMITTED
+        if assignment:
+            assignment.task_sheet_link = task_sheet_link
+            assignment.employee_remarks = employee_remarks
+            assignment.submitted_date = timezone_now()
+            assignment.status = submission_status
+            assignment.save(update_fields=["task_sheet_link", "employee_remarks", "submitted_date", "status"])
+            if open_session:
+                assignment.recalc_total_time()
+            task.sync_assignment_status()
+        else:
+            task.task_sheet_link = task_sheet_link
+            task.employee_remarks = employee_remarks
+            task.submitted_date = timezone_now()
+            task.task_status = Task.Status.RESUBMITTED if is_resubmission or task.rework_count > 0 else Task.Status.SUBMITTED
+            task.save(update_fields=["task_sheet_link", "employee_remarks", "submitted_date", "task_status"])
 
         attachment_kwargs = {"uploaded_by": actor} if kind == "employee" else {"uploaded_by_admin": actor}
         from django.conf import settings
@@ -430,12 +500,26 @@ def submit_task(request, pk):
         log_activity(
             task, request.user, ActivityLog.Action.SUBMITTED,
             from_status=from_status, to_status=task.task_status,
-            details={"task_sheet_link": task.task_sheet_link, "attachment_count": len(request.FILES.getlist("attachments"))},
+            details={"task_sheet_link": task_sheet_link, "attachment_count": len(request.FILES.getlist("attachments")), "assignment_id": assignment.id if assignment else None},
         )
 
         # Notify Admin of submission
-        submitter_name = task.assignee_name or "Assignee"
+        submitter_name = assignment.assignee_name if assignment else task.assignee_name or "Assignee"
         from accounts.models import Admin
+
+        if task.inter_team_workflow_id:
+            from ..interteam import step_submitted
+            workflow = step_submitted(task)
+            next_step = workflow.steps.filter(inter_team_is_active=True).select_related("assigned_to").first()
+            if next_step:
+                send_notification(
+                    recipient=next_step.assigned_to,
+                    title="Inter-Team Series Ready",
+                    message=f"Series {next_step.inter_team_sequence} of {workflow.workflow_id} ({workflow.project_name}) is ready: {next_step.task_name}.",
+                    event_type=Notification.EventType.TASK_ASSIGNED,
+                    action_url=task_notification_url(next_step, next_step.assigned_to, tab="list"),
+                    sender_name=submitter_name,
+                )
 
         reporter = (
             task.assigned_by_employee
@@ -443,7 +527,15 @@ def submit_task(request, pk):
             or task.created_by_employee
             or task.created_by_admin
         )
-        if reporter:
+        if task.inter_team_workflow_id:
+            reporter = task.inter_team_workflow.created_by_employee or task.inter_team_workflow.created_by_admin
+        all_assignments_ready = assignment is None or all(
+            item.status in (TaskAssignment.Status.SUBMITTED, TaskAssignment.Status.RESUBMITTED, TaskAssignment.Status.COMPLETED)
+            for item in task.assignments.all()
+        )
+        if task.inter_team_workflow_id:
+            all_assignments_ready = workflow.status == "submitted"
+        if reporter and all_assignments_ready:
             send_notification(
                 recipient=reporter,
                 title="Task Submitted for Review",
@@ -452,7 +544,7 @@ def submit_task(request, pk):
                 action_url=task_notification_url(task, reporter, tab="submitted"),
                 sender_name=submitter_name,
             )
-        else:
+        elif not reporter and all_assignments_ready:
             for adm in Admin.objects.filter(is_active=True):
                 send_notification(
                     recipient=adm,
@@ -463,7 +555,7 @@ def submit_task(request, pk):
                     sender_name=submitter_name,
                 )
 
-    return Response(TaskListSerializer(task).data)
+    return Response(serialize_assignment_task(assignment) if assignment else TaskListSerializer(task).data)
 
 
 @api_view(["GET"])
