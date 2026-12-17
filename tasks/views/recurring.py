@@ -147,6 +147,7 @@ def get_recurring_tasks(request):
                 Q(assigned_to=employee)
                 | Q(assigned_to__belong_to_tl=employee, assigned_to__is_active=True)
                 | Q(created_by_employee=employee)
+                | Q(assigned_by_employee=employee)
             )
         elif scope in {"department", "department_mine"}:
             if not _is_tl(request) or not department:
@@ -256,12 +257,9 @@ def create_recurring_task(request):
                 return Response({"detail": "Choose an active employee from the destination department."}, status=status.HTTP_403_FORBIDDEN)
         elif assignee is not None and (
             not assignee.is_active
-            or (assignee.id != employee.id and assignee.belong_to_tl_id != employee.id)
+            or assignee.department.casefold() != (employee.department or "").casefold()
         ):
-            return Response(
-                {"detail": "You can assign recurring tasks to yourself or your active direct reports."},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+            return Response({"detail": "Choose an active employee from your department."}, status=status.HTTP_403_FORBIDDEN)
 
     from accounts.models import Admin, Employee
 

@@ -181,7 +181,7 @@ def get_my_reports(request):
         .count()
     )
 
-    is_tl_user = _is_tl(employee)
+    is_tl_user = _is_tl(request)
     review_pending = 0
     awaiting_department_approval = 0
     if is_tl_user:
@@ -194,6 +194,18 @@ def get_my_reports(request):
                 assignments__employee__belong_to_tl=employee,
                 assignments__status__in=[TaskAssignment.Status.SUBMITTED, TaskAssignment.Status.RESUBMITTED],
             )
+            | db_models.Q(
+                assigned_by_employee=employee,
+                task_status__in=[Task.Status.SUBMITTED, Task.Status.RESUBMITTED],
+            )
+            | db_models.Q(
+                department__iexact=(employee.department or "").strip(),
+                task_status__in=[Task.Status.SUBMITTED, Task.Status.RESUBMITTED],
+            )
+            | db_models.Q(
+                assignments__employee__department__iexact=(employee.department or "").strip(),
+                assignments__status__in=[TaskAssignment.Status.SUBMITTED, TaskAssignment.Status.RESUBMITTED],
+            )
         ).distinct().count()
         tl_interteam_review = task_list_queryset().filter(
             inter_team_workflow__status="submitted",
@@ -201,6 +213,8 @@ def get_my_reports(request):
         ).filter(
             db_models.Q(inter_team_workflow__created_by_employee=employee)
             | db_models.Q(assigned_to__belong_to_tl=employee)
+            | db_models.Q(assigned_by_employee=employee)
+            | db_models.Q(department__iexact=(employee.department or "").strip())
         ).distinct().count()
         review_pending = tl_non_interteam_review + tl_interteam_review
 

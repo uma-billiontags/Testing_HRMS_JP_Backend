@@ -354,16 +354,20 @@ def get_department_projects(request):
     if not dept:
         return Response({"detail": "Department parameter is required."}, status=status.HTTP_400_BAD_REQUEST)
 
-    tasks_qs = Task.objects.filter(department__iexact=dept)
+    # Assigned work follows the employee's department even if an older task
+    # was created from the wrong department page. Keep unassigned/admin tasks
+    # under their stored department.
+    from django.db.models import Q
+    department_work_q = (
+        Q(assigned_to__department__iexact=dept)
+        | Q(assignments__employee__department__iexact=dept)
+        | Q(assigned_to__isnull=True, assignments__isnull=True, department__iexact=dept)
+        | Q(assigned_to_admin__isnull=False, department__iexact=dept)
+    )
+    tasks_qs = Task.objects.filter(department_work_q)
     if scope == "team":
         if not _is_tl(request):
             return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
-        from django.db.models import Q
-        current_tl = _current_employee(request)
-        tasks_qs = tasks_qs.filter(
-            assigned_to__belong_to_tl=current_tl,
-            assigned_to__is_active=True,
-        )
     elif scope == "department":
         if not (_is_admin(request) or _is_tl(request)):
             return Response({"detail": "Department task access is restricted to admins and team leads."}, status=status.HTTP_403_FORBIDDEN)
@@ -371,7 +375,8 @@ def get_department_projects(request):
     elif scope == "department_mine":
         if not _is_tl(request):
             return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
-        tasks_qs = Task.objects.filter(department__iexact=dept, created_by_employee=_current_employee(request))
+        current_tl = _current_employee(request)
+        tasks_qs = Task.objects.filter(department_work_q, assigned_by_employee=current_tl).distinct()
     elif not _is_admin(request):
         employee = _current_employee(request)
         if employee is None:
@@ -556,22 +561,25 @@ def get_project_tasks(request):
                     department_request_status=outcome_status,
                 ).exclude(created_by_employee__department__iexact=F("department"))
             else:
-                qs = qs.filter(department__iexact=department, created_by_employee=employee).exclude(
-                    department_request_status=Task.DepartmentRequestStatus.REJECTED
+                department_work_q = (
+                    Q(assigned_to__department__iexact=department)
+                    | Q(assignments__employee__department__iexact=department)
+                    | Q(assigned_to__isnull=True, assignments__isnull=True, department__iexact=department)
+                    | Q(assigned_to_admin__isnull=False, department__iexact=department)
                 )
+                qs = qs.filter(department_work_q, assigned_by_employee=employee).exclude(
+                    department_request_status=Task.DepartmentRequestStatus.REJECTED
+                ).distinct()
         elif scope == "team":
             if not _is_tl(request):
                 return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
-            qs = qs.filter(
-                Q(assigned_to=employee)
-                | Q(assigned_to__belong_to_tl=employee, assigned_to__is_active=True)
-                | Q(
-                    created_by_employee=employee,
-                    assigned_to__isnull=True,
-                    assigned_to_admin__isnull=True,
-                    department__iexact=department,
-                )
+            department_work_q = (
+                Q(assigned_to__department__iexact=department)
+                | Q(assignments__employee__department__iexact=department)
+                | Q(assigned_to__isnull=True, assignments__isnull=True, department__iexact=department)
+                | Q(assigned_to_admin__isnull=False, department__iexact=department)
             )
+            qs = qs.filter(department_work_q).distinct()
         else:
             if _is_tl(request):
                 # The personal Tasks workspace contains the TL's own workload.
@@ -645,12 +653,16 @@ def get_project_tasks(request):
             Task.Status.RESUBMITTED,
         ]) | notification_task_q)
     elif bucket == "review":
-        if not _is_admin(request) and scope != "team":
+        if not _is_admin(request) and scope not in {"team", "department_mine"}:
             return Response({"detail": "Only admins and team leads can access the review queue."}, status=status.HTTP_403_FORBIDDEN)
         qs = qs.filter(Q(task_status__in=[
             Task.Status.SUBMITTED,
             Task.Status.RESUBMITTED,
         ]) | Q(assignments__isnull=False) | notification_task_q).distinct()
+        if not _is_admin(request) and scope == "department_mine":
+            # In another department, the selected reporter owns the review
+            # queue regardless of the assignee's normal Reporting To value.
+            qs = qs.filter(assigned_by_employee=employee).distinct()
     elif bucket == "completed":
         qs = qs.filter(Q(task_status=Task.Status.COMPLETED) | notification_task_q)
     elif bucket == "backlog":
@@ -669,6 +681,20 @@ def get_project_tasks(request):
         rows = []
         for task in qs.prefetch_related("assignments"):
             assignments = list(task.assignments.all())
+            if not _is_admin(request) and scope == "team":
+                assignments = [
+                    item for item in assignments
+                    if item.employee_id
+                    and item.employee.is_active
+                    and item.employee.department.strip().casefold() == department.strip().casefold()
+                ]
+            elif not _is_admin(request) and scope == "department_mine":
+                assignments = [
+                    item for item in assignments
+                    if item.employee_id
+                    and item.employee.is_active
+                    and task.assigned_by_employee_id == employee.id
+                ]
             if assignments:
                 if bucket == "completed":
                     rows.extend(serialize_assignment_task(item) for item in assignments if item.status == TaskAssignment.Status.COMPLETED)
@@ -867,7 +893,7 @@ def quick_create_task(request):
                         return Response({"detail": "Select the destination department."}, status=status.HTTP_400_BAD_REQUEST)
                     employee_query = employee_query.filter(department__iexact=department)
                 else:
-                    employee_query = employee_query.filter(Q(pk=current_employee.id) | Q(belong_to_tl=current_employee))
+                    employee_query = employee_query.filter(department__iexact=current_employee.department)
             employee = employee_query.first()
             if employee is None:
                 return Response({"detail": "Choose active employees you are authorized to assign."}, status=status.HTTP_403_FORBIDDEN)
@@ -916,12 +942,16 @@ def quick_create_task(request):
                 if emp is None:
                     return Response({"detail": "Choose an active employee from the selected department."}, status=status.HTTP_403_FORBIDDEN)
             else:
-                # Team delegation remains limited to self and direct reports.
-                emp = Employee.objects.filter(pk=assigned_to_id, is_active=True).filter(
-                    Q(pk=current_tl.id) | Q(belong_to_tl=current_tl)
+                # A department's assignee list is based on department
+                # membership. The selected reporter determines which TL owns
+                # the reporting and review workflow.
+                emp = Employee.objects.filter(
+                    pk=assigned_to_id,
+                    is_active=True,
+                    department__iexact=current_tl.department,
                 ).first()
                 if emp is None:
-                    return Response({"detail": "You can assign tasks to yourself or your active direct reports."}, status=status.HTTP_403_FORBIDDEN)
+                    return Response({"detail": "Choose an active employee from your department."}, status=status.HTTP_403_FORBIDDEN)
         target_admin = None
 
     if emp and not department:
@@ -954,6 +984,10 @@ def quick_create_task(request):
     elif reporter_type in ["tl", "employee"] and reporter_id:
         assigned_by_employee = Employee.objects.filter(pk=reporter_id).first()
 
+    # A single-assignee task belongs to the assignee's department. This keeps
+    # it out of the department page it was created from when those differ.
+    if emp and emp.department:
+        department = emp.department
 
     with transaction.atomic():
         task = Task.objects.create(
@@ -1031,7 +1065,7 @@ def get_all_employees(request):
     if scope == "team":
         if not _is_tl(request):
             return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
-        employees = employees.filter(belong_to_tl=_current_employee(request), is_active=True)
+        employees = employees.filter(department__iexact=department or _current_employee(request).department, is_active=True)
     elif scope in {"department", "department_mine"}:
         if not _is_tl(request):
             return Response({"detail": "Team Lead access is required."}, status=status.HTTP_403_FORBIDDEN)
@@ -1079,8 +1113,6 @@ def get_all_reporters(request):
         is_active=True,
         role__iregex=r"^(tl|team lead)$",
     )
-    if department:
-        team_leads = team_leads.filter(department__iexact=department)
     team_leads = team_leads.order_by("name")
 
     report_to_ids = Employee.objects.filter(is_active=True, belong_to_tl__isnull=False)
@@ -1235,7 +1267,7 @@ def edit_task(request, pk):
                 assignee_changed = True
                 task.assigned_to = target_emp
                 task.assigned_to_admin = None
-                if target_emp and target_emp.department and not data.get("department"):
+                if target_emp and target_emp.department:
                     task.department = target_emp.department
 
         if "assigned_to_admin" in data:

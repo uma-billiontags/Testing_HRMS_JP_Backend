@@ -81,12 +81,11 @@ def start_review(request, pk):
     Compatibility endpoint for opening the review UI. Review does not change task status.
     """
     task = get_object_or_404(Task, pk=pk)
-    if not _can_review_task(request, task):
-        return Response({"detail": "You can't review this task."}, status=status.HTTP_403_FORBIDDEN)
-
     assignment = _requested_assignment(task, request)
     if assignment is False:
         return Response({"detail": "Invalid task assignment."}, status=status.HTTP_404_NOT_FOUND)
+    if not _can_review_task(request, task, assignment):
+        return Response({"detail": "You can't review this task."}, status=status.HTTP_403_FORBIDDEN)
     if assignment:
         if assignment.status not in (TaskAssignment.Status.SUBMITTED, TaskAssignment.Status.RESUBMITTED):
             return Response({"detail": "This assignee's work is not waiting for review."}, status=status.HTTP_400_BAD_REQUEST)
@@ -105,12 +104,11 @@ def start_review(request, pk):
 @permission_classes([IsAuthenticated])
 def approve_task(request, pk):
     task = get_object_or_404(Task, pk=pk)
-    if not _can_review_task(request, task):
-        return Response({"detail": "You can't review this task."}, status=status.HTTP_403_FORBIDDEN)
-
     assignment = _requested_assignment(task, request)
     if assignment is False:
         return Response({"detail": "Invalid task assignment."}, status=status.HTTP_404_NOT_FOUND)
+    if not _can_review_task(request, task, assignment):
+        return Response({"detail": "You can't review this task."}, status=status.HTTP_403_FORBIDDEN)
     if assignment:
         if assignment.status not in (TaskAssignment.Status.SUBMITTED, TaskAssignment.Status.RESUBMITTED):
             return Response({"detail": "This assignee's work is not waiting for review."}, status=status.HTTP_400_BAD_REQUEST)
@@ -189,12 +187,11 @@ def approve_task(request, pk):
 @permission_classes([IsAuthenticated])
 def request_rework(request, pk):
     task = get_object_or_404(Task, pk=pk)
-    if not _can_review_task(request, task):
-        return Response({"detail": "You can't review this task."}, status=status.HTTP_403_FORBIDDEN)
-
     assignment = _requested_assignment(task, request)
     if assignment is False:
         return Response({"detail": "Invalid task assignment."}, status=status.HTTP_404_NOT_FOUND)
+    if not _can_review_task(request, task, assignment):
+        return Response({"detail": "You can't review this task."}, status=status.HTTP_403_FORBIDDEN)
     if assignment:
         if assignment.status not in (TaskAssignment.Status.SUBMITTED, TaskAssignment.Status.RESUBMITTED):
             return Response({"detail": "This assignee's work is not waiting for review."}, status=status.HTTP_400_BAD_REQUEST)

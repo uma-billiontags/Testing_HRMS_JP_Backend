@@ -48,23 +48,57 @@ def _owns_task_for_management(request, task):
     """Admin-only."""
     return _is_admin(request)
 
-def _can_review_task(request, task):
+def _can_review_task(request, task, assignment=None):
     """Admins can review all tasks; TLs can review tasks assigned to direct reports."""
     if _is_admin(request):
         return True
     employee = _current_employee(request)
+    from django.db.models import Q
     if task.inter_team_workflow_id and employee:
         workflow = task.inter_team_workflow
         if workflow.created_by_employee_id == employee.id:
             return True
+        if task.assigned_by_employee_id == employee.id:
+            return True
+        if assignment is not None:
+            return bool(
+                _is_tl(request)
+                and assignment.employee_id
+                and assignment.employee.is_active
+                and (
+                    assignment.employee.belong_to_tl_id == employee.id
+                    or (assignment.employee.department or "").strip().casefold()
+                    == (employee.department or "").strip().casefold()
+                )
+            )
         if _is_tl(request) and task.assigned_to_id and task.assigned_to.belong_to_tl_id == employee.id:
             return True
+    if not employee or not _is_tl(request):
         return False
+    if task.assigned_by_employee_id == employee.id:
+        return True
+    if assignment is not None:
+        return bool(
+            assignment.employee_id
+            and assignment.employee.is_active
+            and (
+                assignment.employee.belong_to_tl_id == employee.id
+                or (assignment.employee.department or "").strip().casefold()
+                == (employee.department or "").strip().casefold()
+            )
+        )
     return bool(
-        employee
-        and _is_tl(request)
-        and task.assigned_to_id
-        and task.assigned_to.belong_to_tl_id == employee.id
+        (task.assigned_to_id and (
+            task.assigned_to.belong_to_tl_id == employee.id
+            or (task.assigned_to.department or "").strip().casefold()
+            == (employee.department or "").strip().casefold()
+        ))
+        or task.assignments.filter(
+            employee__is_active=True,
+        ).filter(
+            Q(employee__belong_to_tl=employee)
+            | Q(employee__department__iexact=employee.department)
+        ).exists()
     )
 
 
